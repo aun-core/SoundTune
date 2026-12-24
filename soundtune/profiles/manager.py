@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from soundtune.audio.eq_bands import derive_profile_bands
 from soundtune.utils.constants import DEFAULT_PROFILE, PROFILE_ORDER
 from soundtune.utils.logger import log_error
 
@@ -39,6 +40,13 @@ class ProfileManager:
             for name, data in profiles.items()
             if isinstance(data, dict)
         }
+        for profile in self._profiles.values():
+            profile["eq_bands"] = derive_profile_bands(
+                float(profile.get("bass_db", 0.0)),
+                float(profile.get("mid_db", 0.0)),
+                float(profile.get("treble_db", 0.0)),
+                float(profile.get("dialogue_db", 0.0)),
+            )
 
     def list_profiles(self) -> list[dict[str, Any]]:
         """Return all profiles as deep copies, ordered by PROFILE_ORDER."""
@@ -78,3 +86,21 @@ class ProfileManager:
     def reset_profile_values(self, name: str) -> dict[str, Any]:
         """Return the built-in starting values for the named profile."""
         return self.get_profile(name)
+
+    def add_profile(self, name: str, values: dict[str, Any]) -> None:
+        """Add or replace an in-memory custom profile."""
+        cleaned = str(name).strip()
+        if not cleaned:
+            raise ValueError("Profile name cannot be empty.")
+        profile = copy.deepcopy(values)
+        profile["name"] = cleaned
+        profile["id"] = cleaned.lower().replace(" ", "-")
+        profile.setdefault("description", f"Custom SoundTune profile: {cleaned}")
+        if "eq_bands" not in profile:
+            profile["eq_bands"] = derive_profile_bands(
+                float(profile.get("bass_db", 0.0)),
+                float(profile.get("mid_db", 0.0)),
+                float(profile.get("treble_db", 0.0)),
+                float(profile.get("dialogue_db", 0.0)),
+            )
+        self._profiles[cleaned] = profile

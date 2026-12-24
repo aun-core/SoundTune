@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from soundtune.audio import apo_config
 from soundtune.audio.apo_config import (
     APOConfigManager,
     get_apo_config_path,
@@ -71,6 +72,23 @@ def test_apply_settings_enabled_writes_eq_and_include(tmp_path: Path) -> None:
     assert main_text_after.count("Include: soundtune.txt") == 1
 
 
+def test_apply_settings_writes_graphic_eq_bands(tmp_path: Path) -> None:
+    manager = APOConfigManager(config_path=tmp_path / "config.txt")
+    manager.apply_settings(
+        settings={
+            "eq_bands": {"31": -3.0, "1000": 4.5, "16000": 2.0},
+            "loudness_db": 0.0,
+        },
+        enabled=True,
+    )
+    content = manager.read_current_config()
+    assert "GraphicEQ:" in content
+    assert "31 -3.00" in content
+    assert "1000 4.50" in content
+    assert "16000 2.00" in content
+    assert "Filter 1:" not in content
+
+
 def test_apply_settings_omits_dialogue_filter_when_zero(tmp_path: Path) -> None:
     manager = APOConfigManager(config_path=tmp_path / "config.txt")
     manager.apply_settings(
@@ -118,3 +136,20 @@ def test_direct_managed_file_path_in_constructor(tmp_path: Path) -> None:
     assert out == managed
     assert managed.is_file()
     assert (tmp_path / "config.txt").read_text(encoding="utf-8").strip() == "Include: soundtune.txt"
+
+
+def test_atomic_write_permission_error_cleans_up_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "soundtune.txt"
+
+    def deny_replace(_source: str, _destination: Path) -> None:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(apo_config.os, "replace", deny_replace)
+    with pytest.raises(PermissionError, match="access denied"):
+        apo_config._atomic_write_text(target, "new config")
+
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import math
 from pathlib import Path
+import subprocess
+import sys
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QPalette
@@ -14,6 +18,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
+    QDoubleSpinBox,
+    QGridLayout,
+    QMenu,
+    QInputDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -23,6 +32,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from soundtune.audio.eq_bands import (
+    BAND_10_FREQS,
+    EQ_MAX_DB,
+    EQ_MIN_DB,
+    STANDARD_31_FREQS,
+    interpolate_bands,
+    derive_profile_bands,
+)
+from soundtune.automation.app_rules import (
+    ActiveAudioAppMonitor,
+    matching_profile,
+    parse_app_profile_rules,
+)
+from soundtune.automation.hotkeys import GlobalHotkeyManager
 from soundtune.audio.apo_config import (
     APOConfigManager,
     get_apo_config_path,
@@ -41,18 +64,22 @@ from soundtune.storage.settings import SettingsManager
 from soundtune.ui.eq_curve import EQCurveWidget
 from soundtune.ui.profile_cards import ProfileCardRow
 from soundtune.ui.settings import SettingsDialog
+from soundtune.ui.tray import SystemTrayController
 from soundtune.utils.constants import (
     APO_DOWNLOAD_URL,
     APP_NAME,
     APP_VERSION,
     BASS_MAX_DB,
     BASS_MIN_DB,
+    DEFAULT_APP_PROFILE_RULES,
     LOUDNESS_MAX_DB,
     LOUDNESS_MIN_DB,
     MID_MAX_DB,
     MID_MIN_DB,
+    PROFILE_ORDER,
     TREBLE_MAX_DB,
     TREBLE_MIN_DB,
+    VIRTUAL_CABLE_DOWNLOAD_URL,
 )
 from soundtune.utils.logger import get_logger, log_error
 
@@ -427,20 +454,39 @@ class MainWindow(QMainWindow):
         self._settings = settings_manager or SettingsManager()
         self._profiles = profile_manager or ProfileManager()
         self._apo_override_manager = apo_manager
+        custom_profiles = self._settings.get("custom_profiles") or {}
+        if isinstance(custom_profiles, dict):
+            for name, values in custom_profiles.items():
+                if isinstance(values, dict):
+                    self._profiles.add_profile(str(name), values)
 
         self._devices: list[AudioDevice] = []
         self._selected_device: str | None = self._settings.get("selected_device")
+        self._selected_device_id: str | None = self._settings.get("selected_device_id")
+        self._preferred_device: str | None = self._selected_device
+        self._preferred_device_id: str | None = self._selected_device_id
         self._active_profile: str = str(
             self._settings.get("active_profile") or self._settings.get("default_profile") or "Movie"
         )
         self._device_disconnected = False
         self._apo_missing = False
+        self._apo_write_error: str | None = None
+        self._cable_missing = False
         self._loading = False
         self._direct_error: str | None = None
+        self._direct_retry_target: str | None = None
+        self._direct_retry_attempts = 0
+        self._allow_close = False
+        self._app_switch_previous: tuple[str, dict] | None = None
         self._direct_engine = RealtimeAudioEngine(
             input_device_name=DEFAULT_BRIDGE_INPUT,
             on_error=self._on_direct_engine_error,
         )
+
+        self._engine_retry_timer = QTimer(self)
+        self._engine_retry_timer.setSingleShot(True)
+        self._engine_retry_timer.setInterval(5000)
+        self._engine_retry_timer.timeout.connect(self._retry_direct_engine)
 
         # Debounce timer for live APO apply so slider dragging stays smooth.
         self._apply_timer = QTimer(self)
@@ -458,11 +504,30 @@ class MainWindow(QMainWindow):
         self.resize(700, 790)
 
         self._build_ui()
+        self._rebuild_band_controls("10")
+        self._tray = SystemTrayController(
+            parent=self,
+            profiles=[str(profile.get("name", "")) for profile in self._profiles.list_profiles()],
+            active_profile=lambda: self._active_profile,
+            processing_enabled=lambda: self._power_btn.isChecked(),
+            on_show=self._show_from_tray,
+            on_quit=self._quit_from_tray,
+            on_toggle_processing=self._power_btn.setChecked,
+            on_select_profile=self._on_profile_selected,
+        )
+        self._app_monitor = ActiveAudioAppMonitor(self)
+        self._app_monitor.apps_detected.connect(self._on_active_audio_apps)
+        self._hotkey_manager = GlobalHotkeyManager(self._on_global_hotkey)
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(not self._tray.is_available)
         self._apply_theme()
         self._load_state_into_ui()
         self._refresh_devices(initial=True)
         self._check_apo_status()
         self._update_status_bar()
+        self._configure_app_switching()
+        self._configure_hotkeys()
         self._schedule_apply()
 
         self._device_timer.start()
@@ -510,9 +575,21 @@ class MainWindow(QMainWindow):
         self._device_combo = QComboBox()
         self._device_combo.setMinimumWidth(220)
         self._device_combo.setMaximumWidth(320)
-        self._device_combo.setToolTip("Choose the speaker or soundbar to tune")
+        self._device_combo.setToolTip(
+            "Choose the physical speaker or soundbar for Direct Engine output. "
+            "Route source audio to Line 1 (Virtual Audio Cable) in Windows; do not choose Line 1 here."
+        )
         self._device_combo.currentIndexChanged.connect(self._on_device_changed)
         top_bar.addWidget(self._device_combo)
+
+        self._movie_night_btn = QPushButton("Movie Night")
+        self._movie_night_btn.setObjectName("linkButton")
+        self._movie_night_btn.setToolTip(
+            "Use the Night profile with -2 dB loudness on the current output"
+        )
+        self._movie_night_btn.setAccessibleName("Movie Night quick preset")
+        self._movie_night_btn.clicked.connect(self._apply_movie_night_preset)
+        top_bar.addWidget(self._movie_night_btn)
 
         self._settings_btn = QPushButton("⚙")
         self._settings_btn.setObjectName("iconButton")
@@ -549,6 +626,63 @@ class MainWindow(QMainWindow):
 
         self._apo_banner.setVisible(False)
         main_layout.addWidget(self._apo_banner)
+
+        self._apo_mode_notice = QFrame()
+        self._apo_mode_notice.setObjectName("bannerWarning")
+        apo_mode_layout = QHBoxLayout(self._apo_mode_notice)
+        apo_mode_layout.setContentsMargins(14, 10, 14, 10)
+        self._apo_mode_label = QLabel(
+            "EQ only: limiter and leveling are not active in Equalizer APO mode."
+        )
+        self._apo_mode_label.setWordWrap(True)
+        apo_mode_layout.addWidget(self._apo_mode_label)
+        self._apo_mode_notice.setVisible(False)
+        main_layout.addWidget(self._apo_mode_notice)
+
+        self._apo_write_banner = QFrame()
+        self._apo_write_banner.setObjectName("bannerWarning")
+        apo_write_layout = QHBoxLayout(self._apo_write_banner)
+        apo_write_layout.setContentsMargins(14, 10, 14, 10)
+        apo_write_layout.setSpacing(10)
+
+        self._apo_write_label = QLabel("")
+        self._apo_write_label.setWordWrap(True)
+        apo_write_layout.addWidget(self._apo_write_label, 1)
+
+        self._apo_admin_btn = QPushButton("Restart as administrator")
+        self._apo_admin_btn.clicked.connect(self._restart_as_admin)
+        apo_write_layout.addWidget(self._apo_admin_btn)
+
+        self._apo_write_banner.setVisible(False)
+        main_layout.addWidget(self._apo_write_banner)
+
+        self._cable_banner = QFrame()
+        self._cable_banner.setObjectName("bannerWarning")
+        cable_layout = QHBoxLayout(self._cable_banner)
+        cable_layout.setContentsMargins(14, 10, 14, 10)
+        cable_layout.setSpacing(10)
+
+        cable_text = QLabel(
+            "VB-Audio Virtual Cable is needed for the Direct Engine. "
+            "Install it, then click Check again."
+        )
+        cable_text.setWordWrap(True)
+        cable_layout.addWidget(cable_text, 1)
+
+        cable_download_btn = QPushButton("Download")
+        cable_download_btn.setObjectName("linkButton")
+        cable_download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cable_download_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(VIRTUAL_CABLE_DOWNLOAD_URL))
+        )
+        cable_layout.addWidget(cable_download_btn)
+
+        cable_recheck_btn = QPushButton("Check again")
+        cable_recheck_btn.clicked.connect(self._recheck_virtual_cable)
+        cable_layout.addWidget(cable_recheck_btn)
+
+        self._cable_banner.setVisible(False)
+        main_layout.addWidget(self._cable_banner)
 
         # Disconnected device warning banner
         self._disconnect_banner = QFrame()
@@ -597,7 +731,55 @@ class MainWindow(QMainWindow):
         self._reset_profile_btn.setToolTip("Undo tweaks and restore this profile's starting values")
         self._reset_profile_btn.clicked.connect(self._on_reset_to_profile)
         eq_header.addWidget(self._reset_profile_btn)
+
+        self._save_profile_btn = QPushButton("Save profile")
+        self._save_profile_btn.setAccessibleName("Save custom profile")
+        self._save_profile_btn.clicked.connect(self._on_save_custom_profile)
+        eq_header.addWidget(self._save_profile_btn)
         eq_layout.addLayout(eq_header)
+
+        mode_row = QHBoxLayout()
+        mode_label = QLabel("EQ view")
+        mode_label.setAccessibleName("EQ band view")
+        mode_row.addWidget(mode_label)
+        self._eq_mode_combo = QComboBox()
+        self._eq_mode_combo.setAccessibleName("EQ view")
+        self._eq_mode_combo.addItem("10 bands", "10")
+        self._eq_mode_combo.addItem("31 bands", "31")
+        self._eq_mode_combo.currentIndexChanged.connect(self._on_eq_mode_changed)
+        mode_row.addWidget(self._eq_mode_combo)
+        mode_row.addStretch(1)
+        eq_layout.addLayout(mode_row)
+
+        bass_row = QHBoxLayout()
+        bass_label = QLabel("Bass level")
+        bass_label.setAccessibleName("Bass level")
+        bass_row.addWidget(bass_label)
+        self._bass_low_btn = QPushButton("Low")
+        self._bass_mid_btn = QPushButton("Mid")
+        self._bass_high_btn = QPushButton("High")
+        for button in (self._bass_low_btn, self._bass_mid_btn, self._bass_high_btn):
+            button.setCheckable(True)
+            button.setAccessibleName(f"{button.text()} bass level")
+        self._bass_low_btn.clicked.connect(lambda: self._on_bass_level_selected("low"))
+        self._bass_mid_btn.clicked.connect(lambda: self._on_bass_level_selected("mid"))
+        self._bass_high_btn.clicked.connect(lambda: self._on_bass_level_selected("high"))
+        bass_row.addWidget(self._bass_low_btn)
+        bass_row.addWidget(self._bass_mid_btn)
+        bass_row.addWidget(self._bass_high_btn)
+        bass_row.addStretch(1)
+        eq_layout.addLayout(bass_row)
+
+        self._band_panel = QWidget()
+        self._band_grid = QGridLayout(self._band_panel)
+        self._band_grid.setContentsMargins(0, 4, 0, 4)
+        self._band_grid.setHorizontalSpacing(10)
+        self._band_grid.setVerticalSpacing(8)
+        eq_layout.addWidget(self._band_panel)
+        self._band_sliders: dict[float, QSlider] = {}
+        self._band_spinboxes: dict[float, QDoubleSpinBox] = {}
+        self._active_band_frequencies: tuple[float, ...] = BAND_10_FREQS
+        self._building_band_controls = False
 
         self._bass_row = _LabeledSliderRow("Bass", BASS_MIN_DB, BASS_MAX_DB, step=0.5, unit="dB")
         self._mid_row = _LabeledSliderRow("Mid", MID_MIN_DB, MID_MAX_DB, step=0.5, unit="dB")
@@ -618,6 +800,13 @@ class MainWindow(QMainWindow):
         ):
             row.slider.valueChanged.connect(self._on_eq_control_changed)
             eq_layout.addWidget(row)
+        for row in (
+            self._bass_row,
+            self._mid_row,
+            self._treble_row,
+            self._dialogue_row,
+        ):
+            row.setVisible(False)
 
         main_layout.addWidget(eq_card)
 
@@ -697,9 +886,226 @@ class MainWindow(QMainWindow):
 
         self._preamp_label = QLabel("")
         self._preamp_label.setObjectName("mutedLabel")
+        self._preamp_label.setAccessibleName("Preamp and headroom")
         bottom_layout.addWidget(self._preamp_label)
 
         outer.addWidget(bottom_bar)
+
+    # ------------------------------------------------------------------
+    # Precise EQ bands
+    # ------------------------------------------------------------------
+    def _rebuild_band_controls(self, mode: str) -> None:
+        if mode == "31":
+            frequencies: tuple[float, ...] = tuple(STANDARD_31_FREQS)
+        else:
+            frequencies = tuple(float(freq) for freq in BAND_10_FREQS)
+
+        self._active_band_frequencies = frequencies
+        self._building_band_controls = True
+        while self._band_grid.count():
+            item = self._band_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._band_sliders.clear()
+        self._band_spinboxes.clear()
+
+        columns = 5 if mode == "31" else 2
+        for index, freq in enumerate(frequencies):
+            row = (index // columns) * 3
+            column = index % columns
+
+            label = QLabel(self._format_eq_frequency(freq))
+            label.setAccessibleName(f"Frequency {self._format_eq_frequency(freq)}")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._band_grid.addWidget(label, row, column)
+
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(int(EQ_MIN_DB * 10), int(EQ_MAX_DB * 10))
+            slider.setSingleStep(5)
+            slider.setPageStep(10)
+            slider.setAccessibleName(
+                f"Gain at {self._format_eq_frequency(freq)}"
+            )
+            slider.valueChanged.connect(
+                lambda value, f=freq: self._on_band_slider_changed(f, value)
+            )
+            slider.sliderReleased.connect(
+                lambda f=freq: self._on_band_slider_released(f)
+            )
+            self._band_grid.addWidget(slider, row + 1, column)
+            self._band_sliders[freq] = slider
+
+            spin = QDoubleSpinBox()
+            spin.setRange(EQ_MIN_DB, EQ_MAX_DB)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.5)
+            spin.setSuffix(" dB")
+            spin.setAccessibleName(
+                f"Exact gain at {self._format_eq_frequency(freq)}"
+            )
+            spin.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            spin.customContextMenuRequested.connect(
+                lambda _pos, f=freq, s=spin: self._show_band_reset_menu(f, s)
+            )
+            spin.editingFinished.connect(
+                lambda f=freq, s=spin: self._on_band_typed_changed(f, s)
+            )
+            self._band_grid.addWidget(spin, row + 2, column)
+            self._band_spinboxes[freq] = spin
+
+        self._building_band_controls = False
+
+    @staticmethod
+    def _format_eq_frequency(freq: float) -> str:
+        if freq >= 1000:
+            value = freq / 1000
+            return f"{value:g} kHz"
+        if freq.is_integer():
+            return f"{int(freq)} Hz"
+        return f"{freq:g} Hz"
+
+    def _current_band_gains(self) -> dict[float, float]:
+        return {
+            freq: float(self._band_spinboxes[freq].value())
+            for freq in self._active_band_frequencies
+        }
+
+    def _set_band_gains(self, gains: dict[float, float]) -> None:
+        self._building_band_controls = True
+        try:
+            for freq in self._active_band_frequencies:
+                gain = float(gains.get(freq, gains.get(str(freq), 0.0)))
+                gain = max(EQ_MIN_DB, min(EQ_MAX_DB, gain))
+                if freq in self._band_sliders:
+                    self._band_sliders[freq].setValue(int(round(gain * 10)))
+                if freq in self._band_spinboxes:
+                    self._band_spinboxes[freq].setValue(gain)
+        finally:
+            self._building_band_controls = False
+        self._sync_eq_curve()
+
+    def _on_eq_mode_changed(self, _index: int) -> None:
+        mode = str(self._eq_mode_combo.currentData() or "10")
+        old_mode = "31" if mode == "10" and getattr(self, "_eq_mode_last", "10") == "31" else "10"
+        self._eq_mode_last = mode
+        old_gains = self._current_band_gains()
+        if old_gains:
+            if mode == "31":
+                new_gains = interpolate_bands(
+                    tuple(old_gains), tuple(old_gains.values()), STANDARD_31_FREQS
+                )
+            else:
+                new_gains = {}
+                for freq in BAND_10_FREQS:
+                    nearest = min(old_gains, key=lambda f: abs(math.log10(f) - math.log10(freq)))
+                    new_gains[float(freq)] = old_gains[nearest]
+        else:
+            new_gains = {}
+        self._rebuild_band_controls(mode)
+        self._set_band_gains(new_gains)
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _on_band_slider_changed(self, freq: float, value: int) -> None:
+        if self._building_band_controls:
+            return
+        gain = value / 10.0
+        spin = self._band_spinboxes.get(freq)
+        if spin is not None:
+            spin.blockSignals(True)
+            spin.setValue(gain)
+            spin.blockSignals(False)
+        self._sync_eq_curve()
+
+    def _on_band_slider_released(self, freq: float) -> None:
+        if self._building_band_controls:
+            return
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _on_band_typed_changed(self, freq: float, spin: QDoubleSpinBox) -> None:
+        if self._building_band_controls:
+            return
+        gain = float(spin.value())
+        slider = self._band_sliders.get(freq)
+        if slider is not None:
+            slider.blockSignals(True)
+            slider.setValue(int(round(gain * 10)))
+            slider.blockSignals(False)
+        self._sync_eq_curve()
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _show_band_reset_menu(self, freq: float, spin: QDoubleSpinBox) -> None:
+        menu = QMenu(self)
+        reset_action = menu.addAction(
+            f"Reset {self._format_eq_frequency(freq)} to profile"
+        )
+        reset_action.triggered.connect(lambda: self._reset_band_to_profile(freq, spin))
+        menu.exec(spin.mapToGlobal(spin.rect().bottomLeft()))
+
+    def _reset_band_to_profile(self, freq: float, spin: QDoubleSpinBox) -> None:
+        preset = self._profiles.get_profile(self._active_profile)
+        eq_bands = preset.get("eq_bands")
+        mode = str(self._eq_mode_combo.currentData() or "10")
+        gains = eq_bands.get(mode) if isinstance(eq_bands, dict) else None
+        gain = float(gains.get(freq, gains.get(str(freq), 0.0))) if isinstance(gains, dict) else 0.0
+        spin.setValue(gain)
+        slider = self._band_sliders.get(freq)
+        if slider is not None:
+            slider.setValue(int(round(gain * 10)))
+        self._sync_eq_curve()
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _on_bass_level_selected(self, level: str) -> None:
+        key = f"bass_{level}_db"
+        gain = float(self._settings.get(key, {"low": -3.0, "mid": 0.0, "high": 4.0}[level]))
+        gain = max(EQ_MIN_DB, min(EQ_MAX_DB, gain))
+        gains = self._current_band_gains()
+        mode = str(self._eq_mode_combo.currentData() or "10")
+        frequencies = (
+            (63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0)
+            if mode == "31"
+            else (62.0, 125.0, 250.0)
+        )
+        for freq in frequencies:
+            nearest = min(gains, key=lambda f: abs(math.log10(f) - math.log10(freq)))
+            gains[nearest] = gain
+        self._set_band_gains(gains)
+        self._sync_bass_button_state(level)
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _step_bass(self, steps: int) -> None:
+        gains = self._current_band_gains()
+        mode = str(self._eq_mode_combo.currentData() or "10")
+        frequencies = (
+            (63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0)
+            if mode == "31"
+            else (62.0, 125.0, 250.0)
+        )
+        for freq in frequencies:
+            nearest = min(gains, key=lambda f: abs(math.log10(f) - math.log10(freq)))
+            gains[nearest] = max(
+                EQ_MIN_DB,
+                min(EQ_MAX_DB, float(gains[nearest]) + steps),
+            )
+        self._set_band_gains(gains)
+        self._sync_bass_button_state(None)
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _sync_bass_button_state(self, selected: str | None) -> None:
+        for level, button in (
+            ("low", self._bass_low_btn),
+            ("mid", self._bass_mid_btn),
+            ("high", self._bass_high_btn),
+        ):
+            button.blockSignals(True)
+            button.setChecked(level == selected)
+            button.blockSignals(False)
 
     # ------------------------------------------------------------------
     # Theme
@@ -742,6 +1148,11 @@ class MainWindow(QMainWindow):
             "limiter_enabled": self._limiter_cb.isChecked(),
             "limiter_threshold_db": self._limiter_thresh_row.value(),
             "limiter_release_ms": float(self._limiter_release_row.value()),
+            "eq_mode": str(self._eq_mode_combo.currentData() or "10"),
+            "eq_bands": {
+                str(freq): gain
+                for freq, gain in self._current_band_gains().items()
+            },
         }
 
     def _load_values_into_controls(self, values: dict) -> None:
@@ -764,6 +1175,27 @@ class MainWindow(QMainWindow):
             self._limiter_release_row.set_value(values.get("limiter_release_ms", 150.0))
             self._limiter_thresh_row.slider.setEnabled(limiter_on)
             self._limiter_release_row.slider.setEnabled(limiter_on)
+
+            mode = str(values.get("eq_mode", "10"))
+            if mode not in ("10", "31"):
+                mode = "10"
+            eq_bands = values.get("eq_bands")
+            gains: dict | None = None
+            if isinstance(eq_bands, dict):
+                nested = eq_bands.get(mode)
+                if isinstance(nested, dict):
+                    gains = nested
+                elif eq_bands:
+                    gains = eq_bands
+            if gains is None:
+                gains = {}
+
+            self._eq_mode_combo.blockSignals(True)
+            idx = self._eq_mode_combo.findData(mode)
+            self._eq_mode_combo.setCurrentIndex(max(0, idx))
+            self._eq_mode_combo.blockSignals(False)
+            self._rebuild_band_controls(mode)
+            self._set_band_gains(gains)
         finally:
             self._loading = False
 
@@ -776,37 +1208,92 @@ class MainWindow(QMainWindow):
         self._power_btn.setText("ON" if enabled else "OFF")
         self._power_btn.blockSignals(False)
 
+        device_record = self._device_profile_record()
         self._active_profile = str(
-            self._settings.get("active_profile") or self._settings.get("default_profile") or "Movie"
+            (device_record or {}).get("active_profile")
+            or self._settings.get("active_profile")
+            or self._settings.get("default_profile")
+            or "Movie"
         )
         self._profile_row.set_active_profile(self._active_profile)
 
         base_values = self._profiles.get_profile(self._active_profile)
-        overrides = self._settings.get("overrides") or {}
-        if isinstance(overrides, dict):
-            # Support both flat dict and nested {profile_name: dict} formats cleanly.
-            if self._active_profile in overrides and isinstance(overrides[self._active_profile], dict):
-                merged = {**base_values, **overrides[self._active_profile]}
-            elif any(k in base_values for k in overrides):
-                merged = {**base_values, **overrides}
+        if device_record is not None:
+            device_overrides = device_record.get("profiles", {})
+            profile_values = (
+                device_overrides.get(self._active_profile)
+                if isinstance(device_overrides, dict)
+                else None
+            )
+            merged = (
+                {**base_values, **profile_values}
+                if isinstance(profile_values, dict)
+                else base_values
+            )
+        else:
+            overrides = self._settings.get("overrides") or {}
+            if isinstance(overrides, dict):
+                # Support both flat dict and nested {profile_name: dict} formats cleanly.
+                if self._active_profile in overrides and isinstance(overrides[self._active_profile], dict):
+                    merged = {**base_values, **overrides[self._active_profile]}
+                elif any(k in base_values for k in overrides):
+                    merged = {**base_values, **overrides}
+                else:
+                    merged = base_values
             else:
                 merged = base_values
-        else:
-            merged = base_values
 
         self._load_values_into_controls(merged)
         self._eq_curve.set_enabled_state(enabled)
 
     def _save_current_overrides(self) -> None:
         current = self._current_audio_settings()
-        self._settings.update(
-            {
-                "active_profile": self._active_profile,
-                "enabled": self._power_btn.isChecked(),
-                "selected_device": self._selected_device,
-                "overrides": current,
-            }
-        )
+        values = {
+            "active_profile": self._active_profile,
+            "enabled": self._power_btn.isChecked(),
+            "selected_device": self._selected_device,
+            "selected_device_id": self._selected_device_id,
+            "overrides": current,
+        }
+        if self._selected_device_id:
+            device_profiles = self._settings.get("device_profiles") or {}
+            if not isinstance(device_profiles, dict):
+                device_profiles = {}
+            record = device_profiles.get(self._selected_device_id)
+            if not isinstance(record, dict):
+                record = {"profiles": {}}
+            profile_values = record.get("profiles")
+            if not isinstance(profile_values, dict):
+                profile_values = {}
+            profile_values[self._active_profile] = current
+            record.update(
+                {
+                    "active_profile": self._active_profile,
+                    "profiles": profile_values,
+                }
+            )
+            device_profiles[self._selected_device_id] = record
+            values["device_profiles"] = device_profiles
+        self._settings.update(values)
+
+    def _device_profile_record(self) -> dict | None:
+        if not self._selected_device_id:
+            return None
+        device_profiles = self._settings.get("device_profiles")
+        if not isinstance(device_profiles, dict):
+            return None
+        record = device_profiles.get(self._selected_device_id)
+        return record if isinstance(record, dict) else None
+
+    def _profile_values_for_device(self, profile_name: str) -> dict:
+        base_values = self._profiles.get_profile(profile_name)
+        record = self._device_profile_record()
+        profiles = (record or {}).get("profiles", {})
+        if isinstance(profiles, dict):
+            stored = profiles.get(profile_name)
+            if isinstance(stored, dict):
+                return {**base_values, **stored}
+        return base_values
 
     def _sync_eq_curve(self) -> None:
         self._eq_curve.set_gains(
@@ -815,6 +1302,7 @@ class MainWindow(QMainWindow):
             treble_db=self._treble_row.value(),
             dialogue_db=self._dialogue_row.value(),
         )
+        self._eq_curve.set_band_gains(self._current_band_gains())
         self._eq_curve.set_enabled_state(self._power_btn.isChecked())
 
         try:
@@ -836,6 +1324,22 @@ class MainWindow(QMainWindow):
             )
             sign = "+" if preamp > 0 else ""
             self._preamp_label.setText(f"Headroom {sign}{preamp:.1f} dB")
+            if preamp < -0.05:
+                tooltip = (
+                    f"The output is reduced by {abs(preamp):.1f} dB of preamp/headroom "
+                    "to keep the combined EQ and loudness from clipping."
+                )
+            elif preamp > 0.05:
+                tooltip = (
+                    f"The preamp/headroom is set to +{preamp:.1f} dB after the "
+                    "safe clipping calculation."
+                )
+            else:
+                tooltip = (
+                    "No preamp/headroom reduction is needed for the current "
+                    "EQ and loudness settings."
+                )
+            self._preamp_label.setToolTip(tooltip)
         except Exception:
             self._preamp_label.setText("")
 
@@ -846,18 +1350,34 @@ class MainWindow(QMainWindow):
         self._power_btn.setText("ON" if checked else "OFF")
         self._eq_curve.set_enabled_state(checked)
         self._settings.set("enabled", bool(checked))
+        self._tray.refresh_state()
         self._update_status_bar()
         self._schedule_apply()
 
     def _on_profile_selected(self, name: str) -> None:
+        self._app_switch_previous = None
+        self._activate_profile(name)
+
+    def _apply_movie_night_preset(self) -> None:
+        self._activate_profile("Night")
+        self._loudness_row.set_value(-2.0)
+        self._leveling_cb.setChecked(True)
+        self._limiter_cb.setChecked(True)
+        self._sync_bass_button_state("low")
+        self._sync_eq_curve()
+        self._save_current_overrides()
+        self._schedule_apply()
+
+    def _activate_profile(self, name: str) -> None:
         try:
-            preset = self._profiles.get_profile(name)
+            preset = self._profile_values_for_device(name)
         except Exception as exc:
             log_error(f"Could not load profile '{name}'", exc)
             return
         self._active_profile = name
         self._load_values_into_controls(preset)
         self._save_current_overrides()
+        self._tray.refresh_state()
         self._update_status_bar()
         self._schedule_apply()
 
@@ -870,6 +1390,65 @@ class MainWindow(QMainWindow):
         self._load_values_into_controls(preset)
         self._save_current_overrides()
         self._schedule_apply()
+
+    def _on_save_custom_profile(self) -> None:
+        name, accepted = QInputDialog.getText(
+            self,
+            "Save custom profile",
+            "Profile name:",
+        )
+        name = name.strip()
+        if not accepted or not name:
+            return
+        values = self._current_audio_settings()
+        values["name"] = name
+        values["description"] = f"Custom SoundTune profile: {name}"
+        values["eq_bands"] = {
+            "10": {
+                str(freq): gain
+                for freq, gain in derive_profile_bands(
+                    values["bass_db"],
+                    values["mid_db"],
+                    values["treble_db"],
+                    values["dialogue_db"],
+                )["10"].items()
+            },
+            "31": {
+                str(freq): gain
+                for freq, gain in derive_profile_bands(
+                    values["bass_db"],
+                    values["mid_db"],
+                    values["treble_db"],
+                    values["dialogue_db"],
+                )["31"].items()
+            },
+        }
+        if str(self._eq_mode_combo.currentData() or "10") == "10":
+            values["eq_bands"]["10"] = {
+                str(freq): gain
+                for freq, gain in self._current_band_gains().items()
+            }
+            values["eq_bands"]["31"] = {
+                str(freq): gain
+                for freq, gain in interpolate_bands(
+                    tuple(self._current_band_gains()),
+                    tuple(self._current_band_gains().values()),
+                    STANDARD_31_FREQS,
+                ).items()
+            }
+        else:
+            values["eq_bands"]["31"] = {
+                str(freq): gain
+                for freq, gain in self._current_band_gains().items()
+            }
+        self._profiles.add_profile(name, values)
+        custom_profiles = self._settings.get("custom_profiles") or {}
+        if not isinstance(custom_profiles, dict):
+            custom_profiles = {}
+        custom_profiles[name] = values
+        self._settings.set("custom_profiles", custom_profiles)
+        self._profile_row.add_profile(name)
+        self._on_profile_selected(name)
 
     def _on_eq_control_changed(self, _value=None) -> None:
         if self._loading:
@@ -891,9 +1470,29 @@ class MainWindow(QMainWindow):
     def _on_device_changed(self, index: int) -> None:
         if self._loading or index < 0:
             return
-        dev_name = self._device_combo.itemData(index)
-        self._selected_device = dev_name
-        self._settings.set("selected_device", dev_name)
+        device_key = self._device_combo.itemData(index)
+        selected = next(
+            (device for device in self._devices if device.id == device_key),
+            None,
+        )
+        self._selected_device_id = selected.id if selected is not None else device_key
+        if selected is not None:
+            self._selected_device = selected.name
+            self._preferred_device = selected.name
+            self._preferred_device_id = selected.id
+        elif device_key is None:
+            self._selected_device = None
+            self._selected_device_id = None
+            self._preferred_device = None
+            self._preferred_device_id = None
+        self._app_switch_previous = None
+        self._settings.update(
+            {
+                "selected_device": self._selected_device,
+                "selected_device_id": self._selected_device_id,
+            }
+        )
+        self._load_state_into_ui()
         self._update_disconnect_banner()
         self._update_status_bar()
         self._schedule_apply()
@@ -913,15 +1512,22 @@ class MainWindow(QMainWindow):
     def _on_settings_dialog_changed(self) -> None:
         self._apply_theme()
         self._check_apo_status()
+        self._configure_app_switching()
+        self._configure_hotkeys()
         self._update_status_bar()
         self._schedule_apply()
 
     def _on_all_settings_reset(self) -> None:
         self._selected_device = self._settings.get("selected_device")
+        self._selected_device_id = self._settings.get("selected_device_id")
+        self._preferred_device = self._selected_device
+        self._preferred_device_id = self._selected_device_id
         self._load_state_into_ui()
         self._refresh_devices(initial=False)
         self._apply_theme()
         self._check_apo_status()
+        self._configure_app_switching()
+        self._configure_hotkeys()
         self._update_status_bar()
         self._schedule_apply()
 
@@ -929,6 +1535,7 @@ class MainWindow(QMainWindow):
     # Devices & Equalizer APO Checks
     # ------------------------------------------------------------------
     def _refresh_devices(self, initial: bool = False) -> None:
+        previous_device_id = self._selected_device_id
         try:
             self._devices = list_playback_devices()
         except Exception as exc:
@@ -944,29 +1551,101 @@ class MainWindow(QMainWindow):
 
         if initial and (not self._selected_device or behavior == "follow_default"):
             if default_dev is not None:
-                self._selected_device = default_dev.name
+                initial_device = (
+                    default_dev
+                    if default_dev.name.lower() != DEFAULT_BRIDGE_INPUT.lower()
+                    else next(
+                        (
+                            dev
+                            for dev in self._devices
+                            if dev.name.lower() != DEFAULT_BRIDGE_INPUT.lower()
+                            and "virtual" not in dev.name.lower()
+                            and "cable" not in dev.name.lower()
+                        ),
+                        None,
+                    )
+                )
+                if initial_device is not None:
+                    self._selected_device = initial_device.name
+                    self._selected_device_id = initial_device.id
+                    self._preferred_device = initial_device.name
+                    self._preferred_device_id = initial_device.id
+
+        if self._preferred_device_id or self._preferred_device:
+            preferred_found = next(
+                (
+                    dev
+                    for dev in self._devices
+                    if (self._preferred_device_id and dev.id == self._preferred_device_id)
+                    or (not self._preferred_device_id and dev.name == self._preferred_device)
+                ),
+                None,
+            )
+            if preferred_found is not None:
+                self._selected_device = preferred_found.name
+                self._selected_device_id = preferred_found.id
+            elif self._preferred_device:
+                fallback = next(
+                    (
+                        dev
+                        for dev in self._devices
+                        if dev.is_default
+                        and dev.name.lower() != DEFAULT_BRIDGE_INPUT.lower()
+                    ),
+                    None,
+                )
+                if fallback is None:
+                    fallback = next(
+                        (
+                            dev
+                            for dev in self._devices
+                            if dev.name.lower() != DEFAULT_BRIDGE_INPUT.lower()
+                            and "virtual" not in dev.name.lower()
+                            and "cable" not in dev.name.lower()
+                        ),
+                        None,
+                    )
+                if fallback is not None:
+                    self._selected_device = fallback.name
+                    self._selected_device_id = fallback.id
 
         prev = self._device_combo.blockSignals(True)
         self._device_combo.clear()
 
         self._device_combo.addItem("All / Default speaker", None)
-        found_selected = self._selected_device is None
+        found_selected = self._selected_device is None and self._selected_device_id is None
 
         for dev in self._devices:
+            if self._selected_device_id is None and dev.name == self._selected_device:
+                self._selected_device_id = dev.id
+            if self._selected_device_id == dev.id:
+                self._selected_device = dev.name
             label = f"{dev.name} (Default)" if dev.is_default else dev.name
-            self._device_combo.addItem(label, dev.name)
-            if self._selected_device and dev.name == self._selected_device:
+            self._device_combo.addItem(label, dev.id)
+            if self._selected_device_id == dev.id or (
+                self._selected_device_id is None and dev.name == self._selected_device
+            ):
                 self._device_combo.setCurrentIndex(self._device_combo.count() - 1)
                 found_selected = True
 
         if not found_selected and self._selected_device:
             self._device_combo.addItem(
                 f"{self._selected_device} (Disconnected)",
-                self._selected_device,
+                self._selected_device_id or self._selected_device,
             )
             self._device_combo.setCurrentIndex(self._device_combo.count() - 1)
 
         self._device_combo.blockSignals(prev)
+        if self._selected_device_id:
+            self._settings.update(
+                {
+                    "selected_device": self._selected_device,
+                    "selected_device_id": self._selected_device_id,
+                }
+            )
+        if self._selected_device_id != previous_device_id:
+            self._load_state_into_ui()
+        self._refresh_cable_status()
         self._update_disconnect_banner()
         self._update_status_bar()
 
@@ -1006,19 +1685,30 @@ class MainWindow(QMainWindow):
         configured = self._settings.get("audio_engine")
         if configured in ("direct", "apo"):
             return str(configured)
-        return "direct" if has_virtual_cable() else "apo"
+        return "direct" if not self._cable_missing else "apo"
 
     def _on_direct_engine_error(self, message: str) -> None:
         self._direct_error = message
+        if "not currently available" in message.lower():
+            if not self._engine_retry_timer.isActive():
+                delay_ms = min(
+                    5000 * (2 ** min(max(self._direct_retry_attempts - 1, 0), 3)),
+                    30000,
+                )
+                self._engine_retry_timer.start(delay_ms)
+            retry_seconds = max(1, round(self._engine_retry_timer.remainingTime() / 1000))
+            self._direct_error = f"{message} Retrying in about {retry_seconds} seconds."
 
     def _check_apo_status(self) -> None:
         if self._active_engine_mode() == "direct":
             self._apo_missing = False
             self._apo_banner.setVisible(False)
+            self._apo_mode_notice.setVisible(False)
             return
         if self._apo_override_manager is not None:
             self._apo_missing = False
             self._apo_banner.setVisible(False)
+            self._apo_mode_notice.setVisible(True)
             return
         custom_path = self._settings.get("apo_config_path")
         try:
@@ -1028,12 +1718,121 @@ class MainWindow(QMainWindow):
             installed = False
         self._apo_missing = not installed
         self._apo_banner.setVisible(self._apo_missing)
+        self._apo_mode_notice.setVisible(installed)
+
+    def _refresh_cable_status(self) -> None:
+        try:
+            self._cable_missing = not has_virtual_cable()
+        except Exception as exc:
+            log_error("Failed to check for VB-Audio Virtual Cable", exc)
+            self._cable_missing = True
+        self._cable_banner.setVisible(self._cable_missing)
+
+    def _recheck_virtual_cable(self) -> None:
+        self._refresh_cable_status()
+        self._update_status_bar()
+        if not self._cable_missing:
+            self._direct_retry_target = None
+            self._direct_retry_attempts = 0
+            self._schedule_apply()
 
     def _recheck_apo(self) -> None:
         self._check_apo_status()
         if not self._apo_missing:
             self._schedule_apply()
         self._update_status_bar()
+
+    def _configure_app_switching(self) -> None:
+        if self._settings.get("app_profile_switching", False):
+            self._app_monitor.start()
+            return
+        self._app_monitor.stop()
+        if self._app_switch_previous is not None:
+            profile_name, values = self._app_switch_previous
+            self._app_switch_previous = None
+            self._restore_profile_state(profile_name, values)
+
+    def _configure_hotkeys(self) -> None:
+        if not self._settings.get("hotkeys_enabled", False):
+            self._hotkey_manager.stop()
+            return
+        error = self._hotkey_manager.configure(
+            {
+                "toggle processing": str(
+                    self._settings.get("hotkey_toggle_processing", "Ctrl+Alt+S")
+                ),
+                "next profile": str(
+                    self._settings.get("hotkey_next_profile", "Ctrl+Alt+Right")
+                ),
+                "bass low": str(self._settings.get("hotkey_bass_low", "Ctrl+Alt+1")),
+                "bass mid": str(self._settings.get("hotkey_bass_mid", "Ctrl+Alt+2")),
+                "bass high": str(self._settings.get("hotkey_bass_high", "Ctrl+Alt+3")),
+                "bass down": str(self._settings.get("hotkey_bass_down", "Ctrl+Alt+Down")),
+                "bass up": str(self._settings.get("hotkey_bass_up", "Ctrl+Alt+Up")),
+            }
+        )
+        if error:
+            self._logger.warning("Global hotkeys are unavailable: %s", error)
+            QMessageBox.warning(self, "Global hotkeys", error)
+
+    def _on_global_hotkey(self, action: str) -> None:
+        if action == "toggle processing":
+            self._power_btn.setChecked(not self._power_btn.isChecked())
+        elif action == "next profile":
+            try:
+                active_index = next(
+                    index
+                    for index, name in enumerate(PROFILE_ORDER)
+                    if name.lower() == self._active_profile.lower()
+                )
+            except StopIteration:
+                active_index = -1
+            next_profile = PROFILE_ORDER[(active_index + 1) % len(PROFILE_ORDER)]
+            self._on_profile_selected(next_profile)
+        elif action == "bass low":
+            self._on_bass_level_selected("low")
+        elif action == "bass mid":
+            self._on_bass_level_selected("mid")
+        elif action == "bass high":
+            self._on_bass_level_selected("high")
+        elif action == "bass down":
+            self._step_bass(-1)
+        elif action == "bass up":
+            self._step_bass(1)
+
+    def _on_active_audio_apps(self, process_names: object) -> None:
+        if not self._settings.get("app_profile_switching", False):
+            return
+        try:
+            rules = parse_app_profile_rules(
+                str(self._settings.get("app_profile_rules", DEFAULT_APP_PROFILE_RULES))
+            )
+            target_profile = matching_profile(set(process_names), rules)
+        except (TypeError, ValueError) as exc:
+            self._logger.error("Invalid app profile rules: %s", exc)
+            return
+
+        if target_profile is not None:
+            if self._app_switch_previous is None:
+                self._app_switch_previous = (
+                    self._active_profile,
+                    self._current_audio_settings(),
+                )
+            if target_profile.lower() != self._active_profile.lower():
+                self._activate_profile(target_profile)
+        elif self._app_switch_previous is not None:
+            profile_name, values = self._app_switch_previous
+            self._app_switch_previous = None
+            self._restore_profile_state(profile_name, values)
+
+    def _restore_profile_state(self, profile_name: str, values: dict) -> None:
+        self._active_profile = profile_name
+        self._profile_row.set_active_profile(profile_name)
+        self._load_values_into_controls(values)
+        self._save_current_overrides()
+        self._tray.refresh_state()
+        self._update_status_bar()
+        self._schedule_apply()
 
     def _schedule_apply(self) -> None:
         self._apply_timer.start()
@@ -1051,23 +1850,39 @@ class MainWindow(QMainWindow):
 
     def _apply_to_apo(self) -> None:
         if self._active_engine_mode() == "direct":
-            self._direct_error = None
             audio_cfg = self._current_audio_settings()
             enabled = self._power_btn.isChecked()
             self._direct_engine.update_settings(audio_cfg, enabled=enabled)
             if not enabled:
                 self._direct_engine.stop()
+                self._direct_retry_target = None
+                self._direct_retry_attempts = 0
                 self._update_status_bar()
                 return
             target = self._resolve_direct_output_device()
             if target:
-                self._direct_engine.start(target)
+                if target != self._direct_retry_target:
+                    self._engine_retry_timer.stop()
+                    self._direct_retry_target = target
+                    self._direct_retry_attempts = 0
+                if (
+                    not self._engine_retry_timer.isActive()
+                ):
+                    self._direct_error = None
+                    self._direct_retry_attempts += 1
+                    if self._direct_engine.start(target):
+                        self._direct_retry_attempts = 0
+                        self._direct_error = None
             else:
                 self._direct_engine.stop()
+                self._engine_retry_timer.stop()
+                self._direct_retry_target = None
+                self._direct_retry_attempts = 0
                 self._direct_error = "No speaker or soundbar found for Direct Engine."
             self._update_status_bar()
             return
 
+        self._engine_retry_timer.stop()
         self._direct_engine.stop()
         if self._apo_missing and self._apo_override_manager is None:
             return
@@ -1084,8 +1899,64 @@ class MainWindow(QMainWindow):
                 device_name=self._selected_device,
                 enabled=self._power_btn.isChecked(),
             )
+            self._apo_write_error = None
+            self._apo_write_label.setText("")
+            self._apo_admin_btn.setVisible(False)
+            self._apo_write_banner.setVisible(False)
         except Exception as exc:
             log_error("Could not write Equalizer APO config", exc)
+            self._apo_write_error = str(exc)
+            if isinstance(exc, PermissionError):
+                self._apo_write_label.setText(
+                    "SoundTune needs administrator permission to update Equalizer APO."
+                )
+                self._apo_admin_btn.setVisible(True)
+            else:
+                self._apo_write_label.setText(f"Could not update Equalizer APO: {exc}")
+                self._apo_admin_btn.setVisible(False)
+            self._apo_write_banner.setVisible(True)
+            self._update_status_bar()
+
+    def _retry_direct_engine(self) -> None:
+        target = self._resolve_direct_output_device()
+        if (
+            target is None
+            or target != self._direct_retry_target
+            or not self._power_btn.isChecked()
+            or self._active_engine_mode() != "direct"
+        ):
+            return
+        self._direct_retry_attempts += 1
+        if self._direct_engine.start(target):
+            self._direct_retry_attempts = 0
+            self._direct_error = None
+        self._update_status_bar()
+
+    def _restart_as_admin(self) -> None:
+        try:
+            shell_execute = ctypes.windll.shell32.ShellExecuteW
+            shell_execute.restype = ctypes.c_void_p
+            arguments = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+            result = shell_execute(
+                None,
+                "runas",
+                sys.executable,
+                subprocess.list2cmdline(arguments),
+                str(Path.cwd()),
+                1,
+            )
+        except (AttributeError, OSError) as exc:
+            log_error("Could not restart SoundTune as administrator", exc)
+            self._apo_write_label.setText(
+                "Could not request administrator permission. Close SoundTune and restart it as administrator."
+            )
+            return
+        if not result or result <= 32:
+            self._apo_write_label.setText(
+                "Windows could not restart SoundTune as administrator. Close it and try again."
+            )
+            return
+        QApplication.quit()
 
     def _update_status_bar(self) -> None:
         if not self._power_btn.isChecked():
@@ -1100,6 +1971,9 @@ class MainWindow(QMainWindow):
                 f"{self._active_profile} profile active (Direct Engine) -> {target}"
             )
             return
+        if self._apo_write_error:
+            self._status_label.setText(self._apo_write_label.text())
+            return
         if self._apo_missing:
             self._status_label.setText(
                 "Equalizer APO not detected — install it to apply audio changes"
@@ -1113,10 +1987,35 @@ class MainWindow(QMainWindow):
             return
         self._status_label.setText(f"{self._active_profile} profile active on {device_text}")
 
+    def start_minimized_to_tray(self) -> bool:
+        if not self._tray.is_available:
+            return False
+        self.hide()
+        return True
+
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self) -> None:
+        self._allow_close = True
+        self.close()
+        QApplication.quit()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._tray.is_available and not self._allow_close:
+            event.ignore()
+            self.hide()
+            return
+
         self._device_timer.stop()
+        self._engine_retry_timer.stop()
+        self._app_monitor.stop()
+        self._hotkey_manager.stop()
         if self._apply_timer.isActive():
             self._apply_timer.stop()
             self._apply_to_apo()
         self._direct_engine.stop()
+        self._tray.hide()
         super().closeEvent(event)

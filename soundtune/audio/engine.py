@@ -21,6 +21,11 @@ DEFAULT_BRIDGE_INPUT = "Line 1 (Virtual Audio Cable)"
 DEFAULT_BLOCK_SIZE = 512
 
 
+def _is_virtual_cable_name(name: str) -> bool:
+    lowered = name.strip().lower()
+    return "virtual audio cable" in lowered or "cable output" in lowered
+
+
 def find_sounddevice_indices(
     input_name: str,
     output_name: str,
@@ -45,6 +50,7 @@ def find_sounddevice_indices(
 
     in_target = input_name.strip().lower()
     out_target = output_name.strip().lower()
+    look_for_virtual_cable = _is_virtual_cable_name(input_name)
 
     for idx, dev in enumerate(devices):
         name_lower = str(dev.get("name", "")).strip().lower()
@@ -52,12 +58,15 @@ def find_sounddevice_indices(
         prio = api_priority.get(api_name, 9)
         sr = float(dev.get("default_samplerate", 48000.0))
 
-        if int(dev.get("max_input_channels", 0)) >= 2 and (
-            name_lower == in_target or in_target in name_lower
-        ):
+        has_input = int(dev.get("max_input_channels", 0)) >= 1
+        if look_for_virtual_cable:
+            matches_input = _is_virtual_cable_name(name_lower)
+        else:
+            matches_input = name_lower == in_target or in_target in name_lower
+        if has_input and matches_input:
             in_candidates.append((prio, idx, sr))
 
-        if int(dev.get("max_output_channels", 0)) >= 2 and (
+        if int(dev.get("max_output_channels", 0)) >= 1 and (
             name_lower == out_target or out_target in name_lower
         ):
             out_candidates.append((prio, idx, sr))
@@ -68,30 +77,52 @@ def find_sounddevice_indices(
     if not in_candidates:
         return None, (out_candidates[0][1] if out_candidates else None), 48000.0
     if not out_candidates:
+        available_outputs = [
+            f"{str(dev.get('name', '')).strip()} "
+            f"[{apis[dev['hostapi']].get('name', 'unknown API')}, "
+            f"{int(dev.get('max_output_channels', 0))} channel(s)]"
+            for dev in devices
+            if int(dev.get("max_output_channels", 0)) >= 1
+        ]
+        _get_logger().error(
+            "PortAudio found no output matching %r. Available output endpoints: %s",
+            output_name,
+            "; ".join(available_outputs) or "(none)",
+        )
         return in_candidates[0][1], None, in_candidates[0][2]
 
     for in_prio, in_idx, in_sr in in_candidates:
-        for out_prio, out_idx, _out_sr in out_candidates:
+        for out_prio, out_idx, out_sr in out_candidates:
             if in_prio == out_prio:
-                return in_idx, out_idx, in_sr
+                return in_idx, out_idx, out_sr
 
-    return in_candidates[0][1], out_candidates[0][1], in_candidates[0][2]
+    return in_candidates[0][1], out_candidates[0][1], out_candidates[0][2]
+
+
+def refresh_sounddevice_devices(sd_module: Any) -> bool:
+    """Ask PortAudio to rescan Windows endpoints after a Bluetooth reconnect."""
+    reinitialized = False
+    try:
+        terminate = getattr(sd_module, "_terminate", None)
+        initialize = getattr(sd_module, "_initialize", None)
+        if callable(terminate) and callable(initialize):
+            terminate()
+            initialize()
+            reinitialized = True
+    except Exception:
+        reinitialized = False
+    return reinitialized
 
 
 def has_virtual_cable(sd_module: Any = None) -> bool:
     """Return True if a Virtual Audio Cable capture endpoint is available."""
-    try:
-        if sd_module is None:
-            import sounddevice as sd_module  # type: ignore[import-untyped]
-        for dev in sd_module.query_devices():
-            if (
-                int(dev.get("max_input_channels", 0)) >= 2
-                and "line 1" in str(dev.get("name", "")).lower()
-            ):
-                return True
-    except Exception:
-        pass
-    return False
+    if sd_module is None:
+        import sounddevice as sd_module  # type: ignore[import-untyped]
+    return any(
+        int(dev.get("max_input_channels", 0)) >= 1
+        and _is_virtual_cable_name(str(dev.get("name", "")))
+        for dev in sd_module.query_devices()
+    )
 
 
 class RealtimeAudioEngine:
@@ -135,7 +166,8 @@ class RealtimeAudioEngine:
         # Loop-prevention guard: never capture and output on the same device.
         if target.lower() == self.input_device_name.strip().lower():
             self._notify_error(
-                f"Select your speaker or soundbar (not {self.input_device_name}) to avoid an audio loop."
+                f"{self.input_device_name} is the Direct Engine input, not an output speaker. "
+                "Choose your physical speaker or soundbar to avoid an audio loop."
             )
             return False
 
@@ -150,30 +182,83 @@ class RealtimeAudioEngine:
             self._notify_error(f"sounddevice is not installed: {exc}")
             return False
 
-        in_idx, out_idx, default_sr = find_sounddevice_indices(
-            self.input_device_name, target, sd_module=sd
-        )
+        try:
+            in_idx, out_idx, default_sr = find_sounddevice_indices(
+                self.input_device_name, target, sd_module=sd
+            )
+        except Exception as exc:
+            self._notify_error(f"Could not query Direct Engine audio devices: {exc}")
+            return False
         if in_idx is None:
+            input_names = [
+                str(dev.get("name", ""))
+                for dev in sd.query_devices()
+                if int(dev.get("max_input_channels", 0)) >= 1
+            ]
+            self._logger.error(
+                "Virtual Audio Cable input was not found. Available input devices: %s",
+                input_names,
+            )
             self._notify_error(
                 f"Virtual Audio Cable input '{self.input_device_name}' was not found."
             )
             return False
         if out_idx is None:
-            self._notify_error(
-                f"Output device '{target}' is not currently available for Direct Engine."
-            )
+            refresh_sounddevice_devices(sd)
+            try:
+                in_idx, out_idx, default_sr = find_sounddevice_indices(
+                    self.input_device_name, target, sd_module=sd
+                )
+            except Exception as exc:
+                self._notify_error(
+                    f"Could not refresh Direct Engine audio devices: {exc}"
+                )
+                return False
+            if out_idx is None:
+                self._notify_error(
+                    f"Output device '{target}' is not currently available for Direct Engine."
+                )
+                return False
+
+        try:
+            input_info = sd.query_devices(in_idx)
+            output_info = sd.query_devices(out_idx)
+        except Exception as exc:
+            self._notify_error(f"Could not inspect Direct Engine audio devices: {exc}")
+            return False
+        channels = min(
+            2,
+            int(input_info.get("max_input_channels", 2)),
+            int(output_info.get("max_output_channels", 2)),
+        )
+        default_sr = float(output_info.get("default_samplerate", default_sr))
+        if channels < 1:
+            self._notify_error(f"Output device '{target}' has no usable audio channels.")
             return False
 
-        # Try device default rate first, then standard rates.
+        extra_settings = None
+        try:
+            hostapis = sd.query_hostapis()
+            input_api = str(hostapis[int(input_info["hostapi"])].get("name", ""))
+            output_api = str(hostapis[int(output_info["hostapi"])].get("name", ""))
+            if input_api == output_api == "Windows WASAPI":
+                extra_settings = (
+                    sd.WasapiSettings(auto_convert=True),
+                    sd.WasapiSettings(auto_convert=True),
+                )
+        except Exception as exc:
+            self._notify_error(f"Could not configure Direct Engine audio conversion: {exc}")
+            return False
+
         candidate_rates: list[float] = []
-        for rate in (default_sr, 48000.0, 44100.0):
+        for rate in (48000.0, 44100.0, default_sr):
             if rate not in candidate_rates:
                 candidate_rates.append(rate)
 
         last_exc: Exception | None = None
         for sr in candidate_rates:
             try:
-                dsp = RealtimeDSP(sample_rate=sr, channels=2)
+                dsp = RealtimeDSP(sample_rate=sr, channels=channels)
                 dsp.update(self._last_settings, enabled=self._last_enabled)
 
                 def _callback(indata, outdata, frames, time_info, status) -> None:
@@ -184,26 +269,36 @@ class RealtimeAudioEngine:
                     device=(in_idx, out_idx),
                     samplerate=sr,
                     blocksize=DEFAULT_BLOCK_SIZE,
-                    channels=2,
+                    channels=channels,
                     dtype="float32",
                     latency="low",
                     callback=_callback,
+                    extra_settings=extra_settings,
                 )
                 stream.start()
                 self._dsp = dsp
                 self._stream = stream
                 self._current_output = target
                 self._logger.info(
-                    "Direct Engine started: '%s' -> '%s' at %.0f Hz",
+                    "Direct Engine started: '%s' -> '%s' at %.0f Hz, %d channel(s), "
+                    "WASAPI auto-conversion %s",
                     self.input_device_name,
                     target,
                     sr,
+                    channels,
+                    "enabled" if extra_settings is not None else "disabled",
                 )
                 return True
             except Exception as exc:
                 last_exc = exc
 
-        self._notify_error(f"Could not start Direct Engine on '{target}': {last_exc}")
+        details = f"Could not start Direct Engine on '{target}': {last_exc}"
+        if channels == 1 and default_sr <= 16000:
+            details += (
+                " Your output device appears to be in call mode. Play audio through it normally, "
+                "or turn off microphone use for this device in Windows Sound settings."
+            )
+        self._notify_error(details)
         return False
 
     def stop(self) -> None:

@@ -72,3 +72,20 @@ def test_gain_leveling_lifts_quiet_signal() -> None:
     for _ in range(30):
         y = dsp.process(x)
     assert float(np.sqrt(np.mean(y**2))) > float(np.sqrt(np.mean(x**2))) * 1.5
+
+
+def test_typed_band_gain_is_applied_in_dsp() -> None:
+    dsp = RealtimeDSP(sample_rate=48000.0, channels=2)
+    dsp.update(
+        {
+            "eq_bands": {"125": 6.0, "1000": 0.0},
+            "limiter_enabled": False,
+            "leveling_enabled": False,
+        },
+        enabled=True,
+    )
+    x = _sine(125.0, frames=9600)
+    y = dsp.process(x)
+    rms_in = float(np.sqrt(np.mean(x[4800:] ** 2)))
+    rms_out = float(np.sqrt(np.mean(y[4800:] ** 2)))
+    assert rms_out > rms_in * 1.3

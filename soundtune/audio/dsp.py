@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 from scipy.signal import sosfilt
 
+from soundtune.audio.eq_bands import clamp_gain
+
 
 def _rbj_low_shelf(freq_hz: float, gain_db: float, q: float, fs: float) -> np.ndarray:
     if abs(gain_db) < 1e-4:
@@ -80,6 +82,7 @@ class DSPConfig:
     limiter_enabled: bool = True
     limiter_threshold_db: float = -3.0
     limiter_release_ms: float = 150.0
+    eq_bands: dict[float, float] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DSPConfig":
@@ -95,6 +98,7 @@ class DSPConfig:
             limiter_enabled=bool(data.get("limiter_enabled", True)),
             limiter_threshold_db=max(-18.0, min(0.0, float(data.get("limiter_threshold_db", -3.0)))),
             limiter_release_ms=max(20.0, min(1000.0, float(data.get("limiter_release_ms", 150.0)))),
+            eq_bands=data.get("eq_bands") if isinstance(data.get("eq_bands"), dict) else None,
         )
 
 
@@ -108,12 +112,23 @@ class RealtimeDSP:
         self._config = DSPConfig()
         self._sos = self._build_sos(self._config)
         # Filter state shape: (n_sections, channels, 2)
-        self._zi = np.zeros((4, self.channels, 2), dtype=np.float64)
+        self._zi = np.zeros((len(self._sos), self.channels, 2), dtype=np.float64)
         self._leveler_gain = 1.0
         self._limiter_env = 0.0
 
     def _build_sos(self, cfg: DSPConfig) -> np.ndarray:
         fs = self.sample_rate
+        if cfg.eq_bands:
+            band_map = {
+                float(freq): clamp_gain(float(gain))
+                for freq, gain in cfg.eq_bands.items()
+            }
+            frequencies = sorted(band_map)
+            sections = [
+                _rbj_peaking(freq, band_map[freq], 1.0, fs)
+                for freq in frequencies
+            ]
+            return np.vstack(sections)
         return np.vstack(
             [
                 _rbj_low_shelf(120.0, cfg.bass_db, 0.71, fs),
@@ -132,6 +147,8 @@ class RealtimeDSP:
         with self._lock:
             self._config = cfg
             self._sos = sos
+            if len(sos) != self._zi.shape[0] or self.channels != self._zi.shape[1]:
+                self._zi = np.zeros((len(sos), self.channels, 2), dtype=np.float64)
 
     def reset_state(self) -> None:
         with self._lock:
@@ -144,24 +161,29 @@ class RealtimeDSP:
         if block.size == 0:
             return block
 
+        # Ensure that filter coefficients and filter state are swapped atomically.
+        # Without this lock, switching 10/31-band curves can make the callback
+        # use an old SOS state shape during a live audio stream.
         with self._lock:
             cfg = self._config
+            if not cfg.enabled:
+                return block
             sos = self._sos
 
-        if not cfg.enabled:
-            return block
+            if block.ndim == 1:
+                x = block[:, np.newaxis].astype(np.float64, copy=False)
+            else:
+                x = block.astype(np.float64, copy=False)
 
-        # Ensure shape (frames, channels)
-        if block.ndim == 1:
-            x = block[:, np.newaxis].astype(np.float64, copy=False)
-        else:
-            x = block.astype(np.float64, copy=False)
-
-        # 1. Cascaded 4-band EQ with preserved filter state (zero clicks)
-        if x.shape[1] == self._zi.shape[1]:
-            y, self._zi = sosfilt(sos, x, axis=0, zi=self._zi)
-        else:
-            y = sosfilt(sos, x, axis=0)
+            if x.shape[1] == self._zi.shape[1] and len(sos) == self._zi.shape[0]:
+                y, self._zi = sosfilt(sos, x, axis=0, zi=self._zi)
+            else:
+                y = sosfilt(sos, x, axis=0)
+                if x.shape[1] == self.channels:
+                    self._zi = np.zeros(
+                        (len(sos), self.channels, 2),
+                        dtype=np.float64,
+                    )
 
         # 2. Loudness makeup gain (dB -> linear)
         if abs(cfg.loudness_db) > 1e-4:

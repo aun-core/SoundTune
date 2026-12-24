@@ -139,12 +139,31 @@ class EQCurveWidget(QWidget):
         self._mid_db = 0.0
         self._treble_db = 0.0
         self._dialogue_db = 0.0
+        self._band_gains: dict[float, float] = {}
         self._enabled = True
         self._dark_theme = True
 
         self.setMinimumHeight(180)
         self.setMaximumHeight(240)
+        self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        rect = self.rect()
+        left_pad = 40.0
+        right_pad = 18.0
+        plot_w = max(10.0, rect.width() - left_pad - right_pad)
+        x = min(max(float(event.position().x()), left_pad),
+                left_pad + plot_w)
+        ratio = (x - left_pad) / plot_w
+        freq = 10.0 ** (
+            math.log10(FREQ_MIN)
+            + ratio * (math.log10(FREQ_MAX) - math.log10(FREQ_MIN))
+        )
+        db = self.response_at(freq)
+        sign = "+" if db > 0 else ""
+        self.setToolTip(f"{freq:.0f} Hz: {sign}{db:.1f} dB")
+        super().mouseMoveEvent(event)
 
     def set_gains(
         self,
@@ -160,6 +179,14 @@ class EQCurveWidget(QWidget):
         self._dialogue_db = float(dialogue_db)
         self.update()
 
+    def set_band_gains(self, gains: dict[float, float]) -> None:
+        """Replace legacy anchors with the selected 10/31-band curve."""
+        self._band_gains = {
+            float(freq): float(gain)
+            for freq, gain in gains.items()
+        }
+        self.update()
+
     def set_enabled_state(self, enabled: bool) -> None:
         """Show dimmed flat/bypass styling when processing is paused."""
         self._enabled = bool(enabled)
@@ -171,8 +198,31 @@ class EQCurveWidget(QWidget):
         self.update()
 
     def response_at(self, freq: float) -> float:
-        """Return combined EQ response in dB at `freq` Hz."""
+        """Return the exact graphic-EQ value at a frequency."""
         total = 0.0
+        if self._band_gains:
+            points = sorted(
+                (float(band_freq), float(gain))
+                for band_freq, gain in self._band_gains.items()
+            )
+            if freq <= points[0][0]:
+                return max(DB_MIN, min(DB_MAX, points[0][1]))
+            if freq >= points[-1][0]:
+                return max(DB_MIN, min(DB_MAX, points[-1][1]))
+
+            for (left_freq, left_gain), (right_freq, right_gain) in zip(points, points[1:]):
+                if left_freq <= freq <= right_freq:
+                    if right_freq == left_freq:
+                        gain = left_gain
+                    else:
+                        fraction = (
+                            math.log10(freq) - math.log10(left_freq)
+                        ) / (
+                            math.log10(right_freq) - math.log10(left_freq)
+                        )
+                        gain = left_gain + (right_gain - left_gain) * fraction
+                    return max(DB_MIN, min(DB_MAX, gain))
+            return 0.0
         if abs(self._bass_db) > 1e-4:
             coeffs = _low_shelf_coeffs(BASS_FREQ, self._bass_db, BASS_Q)
             total += _biquad_mag_db(*coeffs, freq)
@@ -311,12 +361,19 @@ class EQCurveWidget(QWidget):
 
         # Band anchor dots when enabled
         if self._enabled:
-            anchors = [
-                (BASS_FREQ, self.response_at(BASS_FREQ)),
-                (MID_FREQ, self.response_at(MID_FREQ)),
-                (DIALOGUE_FREQ, self.response_at(DIALOGUE_FREQ)),
-                (TREBLE_FREQ, self.response_at(TREBLE_FREQ)),
-            ]
+            if self._band_gains:
+                anchors = [
+                    (freq, gain)
+                    for freq, gain in self._band_gains.items()
+                    if freq >= FREQ_MIN and freq <= FREQ_MAX
+                ]
+            else:
+                anchors = [
+                    (BASS_FREQ, self.response_at(BASS_FREQ)),
+                    (MID_FREQ, self.response_at(MID_FREQ)),
+                    (DIALOGUE_FREQ, self.response_at(DIALOGUE_FREQ)),
+                    (TREBLE_FREQ, self.response_at(TREBLE_FREQ)),
+                ]
             painter.setBrush(accent)
             painter.setPen(QPen(bg_color, 2))
             for freq, db in anchors:

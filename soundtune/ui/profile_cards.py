@@ -142,6 +142,15 @@ class ProfileCardRow(QWidget):
         for card_name, card in self._cards.items():
             card.set_selected(card_name.lower() == str(name).lower())
 
+    def add_profile(self, name: str) -> None:
+        """Add a custom profile card to the existing row."""
+        if name in self._cards:
+            return
+        card = ProfileCard(name=name, subtitle="Custom", parent=self)
+        card.clicked.connect(self._on_card_clicked)
+        self._cards[name] = card
+        self.layout().addWidget(card)
+
     def active_profile(self) -> str | None:
         for name, card in self._cards.items():
             if card.is_selected():

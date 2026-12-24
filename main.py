@@ -7,6 +7,7 @@ import traceback
 
 from PySide6.QtWidgets import QApplication
 
+from soundtune.storage.settings import SettingsManager
 from soundtune.ui.main_window import MainWindow
 from soundtune.utils.constants import APP_NAME, APP_VERSION
 from soundtune.utils.logger import get_logger, log_error
@@ -35,8 +36,12 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
 
-    window = MainWindow()
+    settings = SettingsManager()
+    window = MainWindow(settings_manager=settings)
     window.show()
+    if "--minimized" in sys.argv or settings.get("start_minimized"):
+        if not window.start_minimized_to_tray():
+            logger.warning("Start minimized was requested, but no system tray is available.")
     return app.exec()
 
 

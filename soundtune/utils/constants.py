@@ -20,6 +20,7 @@ SETTINGS_FILE: Path = APP_DATA_DIR / "settings.json"
 LOG_FILE: Path = APP_DATA_DIR / "soundtune.log"
 
 APO_DOWNLOAD_URL: str = "https://sourceforge.net/projects/equalizerapo/"
+VIRTUAL_CABLE_DOWNLOAD_URL: str = "https://vb-audio.com/Cable/"
 
 # EQ band definitions matching Equalizer APO filter layout
 EQ_BANDS: list[dict[str, Any]] = [
@@ -80,5 +81,9 @@ LOUDNESS_MAX_DB: float = 9.0
 
 DEFAULT_PROFILE: str = "Flat"
 PROFILE_ORDER: list[str] = ["Flat", "Movie", "Music", "Night", "Voice"]
+DEFAULT_APP_PROFILE_RULES: str = (
+    "spotify.exe=Music; vlc.exe=Movie; netflix.exe=Movie; "
+    "chrome.exe=Movie; msedge.exe=Movie; firefox.exe=Movie"
+)
 
 LIMITER_MODES: list[str] = ["Off", "Light", "Moderate", "Strong"]

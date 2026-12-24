@@ -176,6 +176,30 @@ class APOConfigManager:
         dialogue_db = float(settings.get("dialogue_db", 0.0))
         loudness_db = float(settings.get("loudness_db", 0.0))
 
+        eq_bands = settings.get("eq_bands")
+        if isinstance(eq_bands, dict) and eq_bands:
+            band_pairs = []
+            for freq, gain in sorted(
+                (float(freq), float(gain))
+                for freq, gain in eq_bands.items()
+            ):
+                band_pairs.append(f"{freq:g} {gain:.2f}")
+            lines.append(f"GraphicEQ: {' '.join(band_pairs)}")
+        else:
+            lines.append(
+                f"Filter 1: ON LSC Fc {_BASS_FREQ_HZ} Hz Gain {bass_db:.2f} dB Q {_SHELF_Q:.2f}"
+            )
+            lines.append(
+                f"Filter 2: ON PK Fc {_MID_FREQ_HZ} Hz Gain {mid_db:.2f} dB Q {_MID_Q:.2f}"
+            )
+            lines.append(
+                f"Filter 3: ON HSC Fc {_TREBLE_FREQ_HZ} Hz Gain {treble_db:.2f} dB Q {_SHELF_Q:.2f}"
+            )
+            if abs(dialogue_db) >= 0.01:
+                lines.append(
+                    f"Filter 4: ON PK Fc {_DIALOGUE_FREQ_HZ} Hz Gain {dialogue_db:.2f} dB Q {_DIALOGUE_Q:.2f}"
+                )
+
         limiter = LimiterSettings.from_dict(settings)
         safe_preamp = calculate_safe_preamp(
             bass_db=bass_db,
@@ -187,20 +211,6 @@ class APOConfigManager:
         )
 
         lines.append(f"Preamp: {safe_preamp:.2f} dB")
-        lines.append(
-            f"Filter 1: ON LSC Fc {_BASS_FREQ_HZ} Hz Gain {bass_db:.2f} dB Q {_SHELF_Q:.2f}"
-        )
-        lines.append(
-            f"Filter 2: ON PK Fc {_MID_FREQ_HZ} Hz Gain {mid_db:.2f} dB Q {_MID_Q:.2f}"
-        )
-        lines.append(
-            f"Filter 3: ON HSC Fc {_TREBLE_FREQ_HZ} Hz Gain {treble_db:.2f} dB Q {_SHELF_Q:.2f}"
-        )
-        if abs(dialogue_db) >= 0.01:
-            lines.append(
-                f"Filter 4: ON PK Fc {_DIALOGUE_FREQ_HZ} Hz Gain {dialogue_db:.2f} dB Q {_DIALOGUE_Q:.2f}"
-            )
-
         lines.extend(format_apo_limiter_directives(limiter))
         return "\n".join(lines) + "\n"
 
@@ -261,7 +271,11 @@ class APOConfigManager:
             enabled=enabled,
         )
         _atomic_write_text(self.managed_config_path, content)
-        self.ensure_include_in_main_config()
+        if not self.ensure_include_in_main_config():
+            raise PermissionError(
+                f"Could not update Equalizer APO's include in "
+                f"{self.main_config_path or 'config.txt'}."
+            )
         return self.managed_config_path
 
     def read_current_config(self) -> str:

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
+import threading
 from typing import Any, Callable
 
+import numpy as np
+
+from soundtune.audio.devices import get_default_endpoint_volume
 from soundtune.audio.dsp import RealtimeDSP
 
 
@@ -141,6 +146,13 @@ class RealtimeAudioEngine:
         self._current_output: str | None = None
         self._last_settings: dict[str, Any] = {}
         self._last_enabled: bool = True
+        self._callback_error_logged: bool = False
+        self._tap_enabled: bool = False
+        self._tap_lock = threading.Lock()
+        self._tap_chunks: deque[np.ndarray] = deque(maxlen=150)
+        self._sample_rate: float = 48000.0
+        self._vol_stop = threading.Event()
+        self._vol_thread: threading.Thread | None = None
 
     @property
     def is_running(self) -> bool:
@@ -260,10 +272,8 @@ class RealtimeAudioEngine:
             try:
                 dsp = RealtimeDSP(sample_rate=sr, channels=channels)
                 dsp.update(self._last_settings, enabled=self._last_enabled)
-
-                def _callback(indata, outdata, frames, time_info, status) -> None:
-                    # Never log or allocate heavily inside the audio callback.
-                    outdata[:] = dsp.process(indata)
+                self._callback_error_logged = False
+                callback = self._make_callback(dsp)
 
                 stream = sd.Stream(
                     device=(in_idx, out_idx),
@@ -272,13 +282,15 @@ class RealtimeAudioEngine:
                     channels=channels,
                     dtype="float32",
                     latency="low",
-                    callback=_callback,
+                    callback=callback,
                     extra_settings=extra_settings,
                 )
                 stream.start()
                 self._dsp = dsp
                 self._stream = stream
                 self._current_output = target
+                self._sample_rate = float(sr)
+                self._start_volume_watcher(dsp)
                 self._logger.info(
                     "Direct Engine started: '%s' -> '%s' at %.0f Hz, %d channel(s), "
                     "WASAPI auto-conversion %s",
@@ -302,6 +314,10 @@ class RealtimeAudioEngine:
         return False
 
     def stop(self) -> None:
+        self._vol_stop.set()
+        if self._vol_thread is not None:
+            self._vol_thread.join(timeout=0.3)
+            self._vol_thread = None
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -310,6 +326,57 @@ class RealtimeAudioEngine:
                 pass
             self._stream = None
         self._current_output = None
+
+    def _start_volume_watcher(self, dsp: RealtimeDSP) -> None:
+        self._vol_stop.clear()
+
+        def _poll() -> None:
+            while not self._vol_stop.is_set():
+                vol = get_default_endpoint_volume()
+                if vol is not None:
+                    dsp.set_system_volume(vol[0], vol[1])
+                self._vol_stop.wait(0.08)
+
+        self._vol_thread = threading.Thread(target=_poll, daemon=True)
+        self._vol_thread.start()
+
+    def set_tap_enabled(self, enabled: bool) -> None:
+        self._tap_enabled = bool(enabled)
+        if not enabled:
+            with self._tap_lock:
+                self._tap_chunks.clear()
+
+    def get_recent_audio(self, max_seconds: float = 1.5) -> tuple[np.ndarray | None, int]:
+        """Return concatenated recent mono/stereo audio for Auto Sound analysis."""
+        with self._tap_lock:
+            if not self._tap_chunks:
+                return None, int(self._sample_rate)
+            chunks = list(self._tap_chunks)
+        joined = np.concatenate(chunks, axis=0)
+        max_samples = max(1, int(round(max_seconds * self._sample_rate)))
+        if joined.shape[0] > max_samples:
+            joined = joined[-max_samples:]
+        return joined, int(self._sample_rate)
+
+    def _make_callback(self, dsp: Any):
+        """Build a real-time audio callback that never raises an exception."""
+
+        def _callback(indata, outdata, frames, time_info, status) -> None:
+            try:
+                if self._tap_enabled:
+                    with self._tap_lock:
+                        self._tap_chunks.append(np.array(indata, dtype=np.float32, copy=True))
+                outdata[:] = dsp.process(indata)
+            except Exception as exc:
+                outdata[:] = indata
+                if not self._callback_error_logged:
+                    self._callback_error_logged = True
+                    self._logger.error(
+                        "Audio processing error; passing input through unchanged: %s",
+                        exc,
+                    )
+
+        return _callback
 
     def _notify_error(self, message: str) -> None:
         self._logger.error(message)

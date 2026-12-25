@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QPalette
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -51,6 +53,8 @@ from soundtune.audio.apo_config import (
     get_apo_config_path,
     is_apo_installed,
 )
+from soundtune.audio.ambient import measure_ambient_noise
+from soundtune.audio.calibration import CalibrationStore
 from soundtune.audio.devices import (
     AudioDevice,
     get_default_playback_device,
@@ -59,11 +63,20 @@ from soundtune.audio.devices import (
 )
 from soundtune.audio.engine import DEFAULT_BRIDGE_INPUT, RealtimeAudioEngine, has_virtual_cable
 from soundtune.audio.limiter import LimiterSettings, calculate_safe_preamp
+from soundtune.auto.classifier import ContentClassifier
+from soundtune.auto.controller import AutoSoundController
+from soundtune.auto.learning import TargetLearning
+from soundtune.auto.target import TargetSelector
+from soundtune.presets.library import PresetLibrary
 from soundtune.profiles.manager import ProfileManager
 from soundtune.storage.settings import SettingsManager
+from soundtune.storage.usage_log import UsageLogger
 from soundtune.ui.eq_curve import EQCurveWidget
 from soundtune.ui.profile_cards import ProfileCardRow
 from soundtune.ui.settings import SettingsDialog
+from soundtune.ui.tab_auto_sound import AutoSoundTab
+from soundtune.ui.tab_calibration import CalibrationTab
+from soundtune.ui.tab_presets import PresetsTab
 from soundtune.ui.tray import SystemTrayController
 from soundtune.utils.constants import (
     APO_DOWNLOAD_URL,
@@ -183,6 +196,29 @@ def _build_stylesheet(dark: bool) -> str:
         background-color: {surface};
         border: 1px solid {border};
         border-radius: 14px;
+    }}
+    QTabWidget::pane {{
+        border: none;
+        background: transparent;
+        margin-top: 6px;
+    }}
+    QTabBar::tab {{
+        background-color: {surface};
+        color: {muted};
+        border: 1px solid {border};
+        border-radius: 8px;
+        padding: 8px 16px;
+        margin-right: 6px;
+        font-weight: 600;
+    }}
+    QTabBar::tab:selected {{
+        background-color: {accent_soft};
+        color: {text};
+        border-color: {accent};
+    }}
+    QTabBar::tab:hover:!selected {{
+        background-color: {surface_alt};
+        color: {text};
     }}
     QFrame#bannerWarning {{
         background-color: {warning_bg};
@@ -478,10 +514,32 @@ class MainWindow(QMainWindow):
         self._direct_retry_attempts = 0
         self._allow_close = False
         self._app_switch_previous: tuple[str, dict] | None = None
+        self._auto_sound_active = False
+        self._ab_bypass_active = False
+        self._session_started_at = time.monotonic()
+        self._usage_logger = UsageLogger()
+        self._calibration_store = CalibrationStore()
+        self._preset_library = PresetLibrary()
+        self._auto_learning = TargetLearning()
+        self._auto_classifier = ContentClassifier()
+        self._auto_target_selector = TargetSelector(
+            library=self._preset_library,
+            learning=self._auto_learning,
+        )
+        self._auto_controller = AutoSoundController()
         self._direct_engine = RealtimeAudioEngine(
             input_device_name=DEFAULT_BRIDGE_INPUT,
             on_error=self._on_direct_engine_error,
         )
+
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(1500)
+        self._auto_timer.timeout.connect(self._on_auto_sound_tick)
+
+        self._auto_fade_timer = QTimer(self)
+        self._auto_fade_timer.setSingleShot(True)
+        self._auto_fade_timer.setInterval(300)
+        self._auto_fade_timer.timeout.connect(self._apply_to_apo)
 
         self._engine_retry_timer = QTimer(self)
         self._engine_retry_timer.setSingleShot(True)
@@ -590,6 +648,22 @@ class MainWindow(QMainWindow):
         self._movie_night_btn.setAccessibleName("Movie Night quick preset")
         self._movie_night_btn.clicked.connect(self._apply_movie_night_preset)
         top_bar.addWidget(self._movie_night_btn)
+
+        self._ab_btn = QPushButton("A/B")
+        self._ab_btn.setObjectName("linkButton")
+        self._ab_btn.setCheckable(True)
+        self._ab_btn.setChecked(False)
+        self._ab_btn.setAccessibleName("A/B compare processed vs original")
+        self._ab_btn.setToolTip("Compare processed sound against unprocessed original audio")
+        self._ab_btn.toggled.connect(self._on_ab_toggled)
+        top_bar.addWidget(self._ab_btn)
+
+        self._room_noise_btn = QPushButton("Room")
+        self._room_noise_btn.setObjectName("linkButton")
+        self._room_noise_btn.setAccessibleName("Check room noise")
+        self._room_noise_btn.setToolTip("Measure room noise (asks microphone permission first)")
+        self._room_noise_btn.clicked.connect(self._on_check_ambient_noise)
+        top_bar.addWidget(self._room_noise_btn)
 
         self._settings_btn = QPushButton("⚙")
         self._settings_btn.setObjectName("iconButton")
@@ -704,15 +778,45 @@ class MainWindow(QMainWindow):
         self._disconnect_banner.setVisible(False)
         main_layout.addWidget(self._disconnect_banner)
 
+        # Four-tab workspace: Manual, Auto Sound, Calibration, Presets
+        self._tabs = QTabWidget()
+        self._tabs.setAccessibleName("Main sections")
+        main_layout.addWidget(self._tabs, 1)
+
+        manual_scroll = QScrollArea()
+        manual_scroll.setWidgetResizable(True)
+        manual_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        manual_content = QWidget()
+        manual_scroll.setWidget(manual_content)
+        manual_layout = QVBoxLayout(manual_content)
+        manual_layout.setContentsMargins(0, 4, 0, 4)
+        manual_layout.setSpacing(14)
+
+        # Auto Sound lock banner on Manual tab (§5)
+        self._auto_manual_banner = QFrame()
+        self._auto_manual_banner.setObjectName("bannerWarning")
+        auto_banner_layout = QHBoxLayout(self._auto_manual_banner)
+        auto_banner_layout.setContentsMargins(14, 10, 14, 10)
+        auto_banner_label = QLabel(
+            "Auto Sound is controlling EQ. Turn it off to edit manually."
+        )
+        auto_banner_label.setWordWrap(True)
+        auto_banner_layout.addWidget(auto_banner_label, 1)
+        use_manual_inline_btn = QPushButton("Use my settings")
+        use_manual_inline_btn.clicked.connect(self._on_use_my_settings)
+        auto_banner_layout.addWidget(use_manual_inline_btn)
+        self._auto_manual_banner.setVisible(False)
+        manual_layout.addWidget(self._auto_manual_banner)
+
         # Profile row
         profiles = self._profiles.list_profiles()
         self._profile_row = ProfileCardRow(profiles, active_profile=self._active_profile)
         self._profile_row.profile_selected.connect(self._on_profile_selected)
-        main_layout.addWidget(self._profile_row)
+        manual_layout.addWidget(self._profile_row)
 
         # Live EQ curve graph
         self._eq_curve = EQCurveWidget()
-        main_layout.addWidget(self._eq_curve)
+        manual_layout.addWidget(self._eq_curve)
 
         # EQ sliders card
         eq_card = QFrame()
@@ -808,7 +912,8 @@ class MainWindow(QMainWindow):
         ):
             row.setVisible(False)
 
-        main_layout.addWidget(eq_card)
+        self._eq_card = eq_card
+        manual_layout.addWidget(eq_card)
 
         # Volume leveling & limiter card
         vol_card = QFrame()
@@ -871,8 +976,32 @@ class MainWindow(QMainWindow):
         self._adv_limiter_panel.setVisible(False)
         vol_layout.addWidget(self._adv_limiter_panel)
 
-        main_layout.addWidget(vol_card)
-        main_layout.addStretch(1)
+        self._vol_card = vol_card
+        manual_layout.addWidget(vol_card)
+        manual_layout.addStretch(1)
+        self._tabs.addTab(manual_scroll, "Manual")
+
+        # Auto Sound tab (Stage 6)
+        self._auto_sound_tab = AutoSoundTab()
+        self._auto_sound_tab.toggled_requested.connect(self._on_auto_sound_toggled)
+        self._auto_sound_tab.use_manual_requested.connect(self._on_use_my_settings)
+        self._auto_sound_tab.reset_learning_requested.connect(self._on_reset_auto_learning)
+        self._tabs.addTab(self._auto_sound_tab, "Auto Sound")
+
+        # Calibration tab (Stage 4)
+        self._calibration_tab = CalibrationTab(
+            get_device_name=lambda: self._selected_device or "default speaker",
+            is_auto_sound_on=lambda: self._auto_sound_active,
+            store=self._calibration_store,
+        )
+        self._tabs.addTab(self._calibration_tab, "Calibration")
+
+        # Presets tab (Stage 5)
+        self._presets_tab = PresetsTab(
+            get_device_name=lambda: self._selected_device or "All devices",
+            library=self._preset_library,
+        )
+        self._tabs.addTab(self._presets_tab, "Presets")
 
         # Bottom status bar
         bottom_bar = QFrame()
@@ -1125,6 +1254,8 @@ class MainWindow(QMainWindow):
         dark = self._is_dark_theme()
         self.setStyleSheet(_build_stylesheet(dark))
         self._eq_curve.set_dark_theme(dark)
+        self._calibration_tab.set_dark_theme(dark)
+        self._presets_tab.set_dark_theme(dark)
 
     # ------------------------------------------------------------------
     # State Load / Save
@@ -1492,7 +1623,12 @@ class MainWindow(QMainWindow):
                 "selected_device_id": self._selected_device_id,
             }
         )
+        if self._auto_sound_active:
+            self._disable_auto_sound(
+                reason="Output device changed. Auto Sound turned off."
+            )
         self._load_state_into_ui()
+        self._calibration_tab.refresh_for_device(self._selected_device or "default speaker")
         self._update_disconnect_banner()
         self._update_status_bar()
         self._schedule_apply()
@@ -1834,6 +1970,110 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
         self._schedule_apply()
 
+    # ------------------------------------------------------------------
+    # Stage 6: Auto Sound
+    # ------------------------------------------------------------------
+    def _set_manual_controls_locked(self, locked: bool) -> None:
+        self._auto_manual_banner.setVisible(locked)
+        self._profile_row.setEnabled(not locked)
+        self._eq_card.setEnabled(not locked)
+        self._vol_card.setEnabled(not locked)
+
+    def _on_auto_sound_toggled(self, enabled: bool) -> None:
+        if enabled:
+            device_name = self._selected_device or "default speaker"
+            cal = self._calibration_store.get_calibration(device_name)
+            if cal is None:
+                self._auto_sound_tab.set_active_state(False)
+                self._auto_sound_tab.set_message(
+                    f"Calibration is required for {device_name} before turning Auto Sound on."
+                )
+                return
+
+            self._auto_controller.save_manual_snapshot(self._current_audio_settings())
+            self._auto_controller.reset()
+            self._auto_sound_active = True
+            self._auto_sound_tab.set_message(None)
+            self._set_manual_controls_locked(True)
+            self._direct_engine.set_tap_enabled(True)
+            self._auto_timer.start()
+            self._on_auto_sound_tick()
+            self._auto_fade_timer.start()
+        else:
+            self._disable_auto_sound()
+
+    def _disable_auto_sound(self, reason: str | None = None) -> None:
+        self._auto_timer.stop()
+        self._direct_engine.set_tap_enabled(False)
+        self._auto_sound_active = False
+        self._auto_sound_tab.set_active_state(False)
+        self._auto_sound_tab.clear_status()
+        if reason:
+            self._auto_sound_tab.set_message(reason)
+        self._set_manual_controls_locked(False)
+        snap = self._auto_controller.pop_manual_snapshot()
+        if snap is not None:
+            self._load_values_into_controls(snap)
+        self._auto_fade_timer.start()
+        self._update_status_bar()
+
+    def _on_use_my_settings(self) -> None:
+        if self._auto_sound_active:
+            self._disable_auto_sound()
+        self._tabs.setCurrentIndex(0)
+
+    def _on_reset_auto_learning(self) -> None:
+        self._auto_learning.reset()
+        self._auto_sound_tab.set_message("Auto Sound learning data cleared.")
+
+    def _on_auto_sound_tick(self) -> None:
+        if not self._auto_sound_active:
+            return
+        device_name = self._selected_device or "default speaker"
+        cal = self._calibration_store.get_calibration(device_name)
+        if cal is None:
+            self._disable_auto_sound(
+                reason=f"Calibration missing for {device_name}. Auto Sound turned off."
+            )
+            return
+
+        samples, sr = self._direct_engine.get_recent_audio(1.5)
+        if samples is not None and samples.size >= 256:
+            result = self._auto_classifier.classify(samples, sample_rate=sr)
+            content_type = result.content_type
+            loudness_db = result.features.get("loudness_db", -18.0)
+        else:
+            content_type = "music"
+            loudness_db = -18.0
+
+        target = self._auto_target_selector.select_target(content_type)
+        output = self._auto_controller.compute_step(
+            target_31=target.curve_31,
+            calibration_31=cal.curve_31,
+            content_type=content_type,
+            measured_loudness_db=loudness_db,
+        )
+
+        self._loading = True
+        try:
+            self._eq_mode_combo.setCurrentIndex(self._eq_mode_combo.findData("31"))
+            self._rebuild_band_controls("31")
+            self._set_band_gains(output.eq_bands_31)
+            self._loudness_row.set_value(output.loudness_db)
+            self._limiter_cb.setChecked(True)
+            self._leveling_cb.setChecked(True)
+        finally:
+            self._loading = False
+
+        avg_eq = sum(output.eq_bands_31.values()) / max(1, len(output.eq_bands_31))
+        self._auto_sound_tab.update_status(
+            content_type=content_type,
+            preset_name=target.name,
+            device_name=device_name,
+            eq_summary=f"Avg {avg_eq:+.1f} dB | Loudness {output.loudness_db:+.1f} dB | Limiter ON",
+        )
+        self._schedule_apply()
+
     def _schedule_apply(self) -> None:
         self._apply_timer.start()
 
@@ -1851,7 +2091,7 @@ class MainWindow(QMainWindow):
     def _apply_to_apo(self) -> None:
         if self._active_engine_mode() == "direct":
             audio_cfg = self._current_audio_settings()
-            enabled = self._power_btn.isChecked()
+            enabled = self._power_btn.isChecked() and not self._ab_bypass_active
             self._direct_engine.update_settings(audio_cfg, enabled=enabled)
             if not enabled:
                 self._direct_engine.stop()
@@ -1897,7 +2137,7 @@ class MainWindow(QMainWindow):
             mgr.apply_settings(
                 self._current_audio_settings(),
                 device_name=self._selected_device,
-                enabled=self._power_btn.isChecked(),
+                enabled=self._power_btn.isChecked() and not self._ab_bypass_active,
             )
             self._apo_write_error = None
             self._apo_write_label.setText("")
@@ -2003,11 +2243,59 @@ class MainWindow(QMainWindow):
         self.close()
         QApplication.quit()
 
+    def _on_ab_toggled(self, bypassed: bool) -> None:
+        self._ab_bypass_active = bool(bypassed)
+        self._ab_btn.setText("A/B: Raw" if bypassed else "A/B")
+        self._apply_to_apo()
+        if bypassed:
+            self._status_label.setText("A/B Compare: Original (unprocessed) audio")
+        else:
+            self._update_status_bar()
+
+    def _on_check_ambient_noise(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Check room noise?",
+            "SoundTune will briefly listen with your microphone (under 1 second) "
+            "to suggest a gentle clarity boost. Raw audio is deleted immediately.\n\n"
+            "Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            adj = measure_ambient_noise()
+            if adj.treble_boost_db > 0 or adj.loudness_boost_db > 0:
+                self._loudness_row.set_value(
+                    min(LOUDNESS_MAX_DB, self._loudness_row.value() + adj.loudness_boost_db)
+                )
+                self._save_current_overrides()
+                self._schedule_apply()
+            self._status_label.setText(
+                f"Room noise {adj.noise_db:.1f} dBFS "
+                f"(+{adj.loudness_boost_db:.1f} dB loudness)"
+            )
+        except Exception as exc:
+            log_error("Ambient noise check failed", exc)
+            QMessageBox.warning(self, "Room noise check", f"Could not measure room noise:\n{exc}")
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._tray.is_available and not self._allow_close:
             event.ignore()
             self.hide()
             return
+
+        elapsed = max(0.0, time.monotonic() - self._session_started_at)
+        try:
+            self._usage_logger.record_session(
+                mode="Auto Sound" if self._auto_sound_active else "Manual",
+                profile=self._active_profile,
+                device=self._selected_device or "Default speaker",
+                duration_s=elapsed,
+            )
+        except Exception:
+            pass
 
         self._device_timer.stop()
         self._engine_retry_timer.stop()

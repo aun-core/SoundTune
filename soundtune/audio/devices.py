@@ -188,6 +188,47 @@ def get_default_playback_device() -> AudioDevice | None:
     return devices[0] if devices else None
 
 
+def get_default_endpoint_volume() -> tuple[float, bool] | None:
+    """Read (scalar_0_to_1, is_muted) of the Windows default playback device.
+
+    Read-only; never modifies Windows system volume. Returns None if unavailable.
+    """
+    try:
+        from pycaw.pycaw import AudioUtilities  # type: ignore[import-untyped]
+    except Exception:
+        return None
+
+    com_initialized = False
+    comtypes_mod: Any = None
+    try:
+        import comtypes  # type: ignore[import-untyped]
+
+        comtypes_mod = comtypes
+        comtypes.CoInitialize()
+        com_initialized = True
+    except Exception:
+        com_initialized = False
+
+    try:
+        speakers = AudioUtilities.GetSpeakers()
+        if speakers is None:
+            return None
+        endpoint = getattr(speakers, "EndpointVolume", None)
+        if endpoint is None:
+            return None
+        scalar = float(endpoint.GetMasterVolumeLevelScalar())
+        muted = bool(endpoint.GetMute())
+        return max(0.0, min(1.0, scalar)), muted
+    except Exception:
+        return None
+    finally:
+        if com_initialized and comtypes_mod is not None:
+            try:
+                comtypes_mod.CoUninitialize()
+            except Exception:
+                pass
+
+
 def is_device_connected(
     device_name_or_id: str,
     devices: list[AudioDevice] | None = None,

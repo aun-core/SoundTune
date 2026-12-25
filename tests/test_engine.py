@@ -272,3 +272,25 @@ def test_engine_refreshes_portaudio_before_reporting_missing_output(monkeypatch)
     engine = RealtimeAudioEngine()
     assert engine.start("Headphones (NuR_Soundbar20)") is True
     assert refreshes == ["terminate", "initialize"]
+
+
+def test_callback_passes_audio_through_and_logs_once_on_error(caplog) -> None:
+    import numpy as np
+
+    class FailingDSP:
+        def process(self, _indata):
+            raise RuntimeError("boom")
+
+    engine = RealtimeAudioEngine()
+    callback = engine._make_callback(FailingDSP())
+
+    indata = np.array([[0.25, -0.25], [0.5, -0.5]], dtype=np.float32)
+    outdata = np.zeros_like(indata)
+
+    with caplog.at_level("ERROR", logger="soundtune.audio.engine"):
+        callback(indata, outdata, 2, None, None)
+        callback(indata, outdata, 2, None, None)
+
+    assert np.allclose(outdata, indata)
+    error_records = [r for r in caplog.records if "passing input through unchanged" in r.message]
+    assert len(error_records) == 1

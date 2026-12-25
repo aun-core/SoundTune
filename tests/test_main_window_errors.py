@@ -87,6 +87,46 @@ def test_app_profile_switch_returns_to_previous_profile(
     app.processEvents()
 
 
+def test_four_tabs_navigate_without_changing_manual_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import soundtune.ui.main_window as main_window
+    from soundtune.storage.settings import SettingsManager
+
+    monkeypatch.setattr(main_window, "list_playback_devices", lambda: [])
+    monkeypatch.setattr(main_window, "get_default_playback_device", lambda: None)
+    monkeypatch.setattr(main_window, "has_virtual_cable", lambda: False)
+
+    class APOManager:
+        main_config_path = tmp_path / "config.txt"
+        managed_config_path = tmp_path / "soundtune.txt"
+
+        def apply_settings(self, *_args, **_kwargs):
+            pass
+
+    app = QApplication.instance() or QApplication([])
+    window = main_window.MainWindow(
+        settings_manager=SettingsManager(path=tmp_path / "settings.json"),
+        apo_manager=APOManager(),
+    )
+    window._apply_timer.stop()
+
+    tab_names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+    assert tab_names == ["Manual", "Auto Sound", "Calibration", "Presets"]
+
+    before = window._current_audio_settings()
+    for idx in (1, 2, 3, 0):
+        window._tabs.setCurrentIndex(idx)
+        app.processEvents()
+    after = window._current_audio_settings()
+    assert after == before
+
+    window._allow_close = True
+    window.close()
+    app.processEvents()
+
+
 def test_profiles_and_eq_values_are_remembered_per_device(
     tmp_path: Path,
     monkeypatch,
@@ -150,6 +190,46 @@ def test_profiles_and_eq_values_are_remembered_per_device(
     app.processEvents()
 
 
+def test_four_tabs_navigate_without_changing_manual_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import soundtune.ui.main_window as main_window
+    from soundtune.storage.settings import SettingsManager
+
+    monkeypatch.setattr(main_window, "list_playback_devices", lambda: [])
+    monkeypatch.setattr(main_window, "get_default_playback_device", lambda: None)
+    monkeypatch.setattr(main_window, "has_virtual_cable", lambda: False)
+
+    class APOManager:
+        main_config_path = tmp_path / "config.txt"
+        managed_config_path = tmp_path / "soundtune.txt"
+
+        def apply_settings(self, *_args, **_kwargs):
+            pass
+
+    app = QApplication.instance() or QApplication([])
+    window = main_window.MainWindow(
+        settings_manager=SettingsManager(path=tmp_path / "settings.json"),
+        apo_manager=APOManager(),
+    )
+    window._apply_timer.stop()
+
+    tab_names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+    assert tab_names == ["Manual", "Auto Sound", "Calibration", "Presets"]
+
+    before = window._current_audio_settings()
+    for idx in (1, 2, 3, 0):
+        window._tabs.setCurrentIndex(idx)
+        app.processEvents()
+    after = window._current_audio_settings()
+    assert after == before
+
+    window._allow_close = True
+    window.close()
+    app.processEvents()
+
+
 def test_direct_engine_keeps_retrying_a_temporarily_missing_output(
     tmp_path: Path,
     monkeypatch,
@@ -192,6 +272,46 @@ def test_direct_engine_keeps_retrying_a_temporarily_missing_output(
     app.processEvents()
 
 
+def test_four_tabs_navigate_without_changing_manual_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import soundtune.ui.main_window as main_window
+    from soundtune.storage.settings import SettingsManager
+
+    monkeypatch.setattr(main_window, "list_playback_devices", lambda: [])
+    monkeypatch.setattr(main_window, "get_default_playback_device", lambda: None)
+    monkeypatch.setattr(main_window, "has_virtual_cable", lambda: False)
+
+    class APOManager:
+        main_config_path = tmp_path / "config.txt"
+        managed_config_path = tmp_path / "soundtune.txt"
+
+        def apply_settings(self, *_args, **_kwargs):
+            pass
+
+    app = QApplication.instance() or QApplication([])
+    window = main_window.MainWindow(
+        settings_manager=SettingsManager(path=tmp_path / "settings.json"),
+        apo_manager=APOManager(),
+    )
+    window._apply_timer.stop()
+
+    tab_names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+    assert tab_names == ["Manual", "Auto Sound", "Calibration", "Presets"]
+
+    before = window._current_audio_settings()
+    for idx in (1, 2, 3, 0):
+        window._tabs.setCurrentIndex(idx)
+        app.processEvents()
+    after = window._current_audio_settings()
+    assert after == before
+
+    window._allow_close = True
+    window.close()
+    app.processEvents()
+
+
 def test_apo_mode_shows_eq_only_notice(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -222,6 +342,46 @@ def test_apo_mode_shows_eq_only_notice(tmp_path: Path, monkeypatch) -> None:
     assert window._active_engine_mode() == "apo"
     assert not window._apo_mode_notice.isHidden()
     assert "EQ only" in window._apo_mode_label.text()
+
+    window._allow_close = True
+    window.close()
+    app.processEvents()
+
+
+def test_four_tabs_navigate_without_changing_manual_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import soundtune.ui.main_window as main_window
+    from soundtune.storage.settings import SettingsManager
+
+    monkeypatch.setattr(main_window, "list_playback_devices", lambda: [])
+    monkeypatch.setattr(main_window, "get_default_playback_device", lambda: None)
+    monkeypatch.setattr(main_window, "has_virtual_cable", lambda: False)
+
+    class APOManager:
+        main_config_path = tmp_path / "config.txt"
+        managed_config_path = tmp_path / "soundtune.txt"
+
+        def apply_settings(self, *_args, **_kwargs):
+            pass
+
+    app = QApplication.instance() or QApplication([])
+    window = main_window.MainWindow(
+        settings_manager=SettingsManager(path=tmp_path / "settings.json"),
+        apo_manager=APOManager(),
+    )
+    window._apply_timer.stop()
+
+    tab_names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+    assert tab_names == ["Manual", "Auto Sound", "Calibration", "Presets"]
+
+    before = window._current_audio_settings()
+    for idx in (1, 2, 3, 0):
+        window._tabs.setCurrentIndex(idx)
+        app.processEvents()
+    after = window._current_audio_settings()
+    assert after == before
 
     window._allow_close = True
     window.close()
@@ -264,6 +424,46 @@ def test_headroom_label_explains_preamp_reduction(tmp_path: Path, monkeypatch) -
     assert "reduced by" in tooltip.lower()
     assert "clipping" in tooltip.lower()
     assert window._preamp_label.text().startswith("Headroom")
+
+    window._allow_close = True
+    window.close()
+    app.processEvents()
+
+
+def test_four_tabs_navigate_without_changing_manual_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    import soundtune.ui.main_window as main_window
+    from soundtune.storage.settings import SettingsManager
+
+    monkeypatch.setattr(main_window, "list_playback_devices", lambda: [])
+    monkeypatch.setattr(main_window, "get_default_playback_device", lambda: None)
+    monkeypatch.setattr(main_window, "has_virtual_cable", lambda: False)
+
+    class APOManager:
+        main_config_path = tmp_path / "config.txt"
+        managed_config_path = tmp_path / "soundtune.txt"
+
+        def apply_settings(self, *_args, **_kwargs):
+            pass
+
+    app = QApplication.instance() or QApplication([])
+    window = main_window.MainWindow(
+        settings_manager=SettingsManager(path=tmp_path / "settings.json"),
+        apo_manager=APOManager(),
+    )
+    window._apply_timer.stop()
+
+    tab_names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+    assert tab_names == ["Manual", "Auto Sound", "Calibration", "Presets"]
+
+    before = window._current_audio_settings()
+    for idx in (1, 2, 3, 0):
+        window._tabs.setCurrentIndex(idx)
+        app.processEvents()
+    after = window._current_audio_settings()
+    assert after == before
 
     window._allow_close = True
     window.close()

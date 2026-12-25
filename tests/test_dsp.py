@@ -40,6 +40,23 @@ def test_dialogue_boost_increases_speech_band() -> None:
     assert rms_out > rms_in * 1.3
 
 
+def test_system_volume_and_mute_scale_output_even_in_bypass() -> None:
+    dsp = RealtimeDSP(sample_rate=48000.0, channels=2)
+    x = _sine(440.0, frames=1024, amp=0.5)
+
+    dsp.update({}, enabled=False)
+    dsp.set_system_volume(0.5, muted=False)
+    dsp.process(x)  # Ramp from 1.0 -> 0.25
+    y_half = dsp.process(x)
+    assert float(np.max(np.abs(y_half))) < float(np.max(np.abs(x))) * 0.5
+
+    dsp.set_system_volume(0.8, muted=True)
+    # Process 2 blocks so ramp finishes to 0.0
+    dsp.process(x)
+    y_muted = dsp.process(x)
+    assert float(np.max(np.abs(y_muted))) < 1e-6
+
+
 def test_limiter_caps_loud_peaks_below_threshold() -> None:
     dsp = RealtimeDSP(sample_rate=48000.0, channels=2)
     dsp.update(
@@ -89,3 +106,35 @@ def test_typed_band_gain_is_applied_in_dsp() -> None:
     rms_in = float(np.sqrt(np.mean(x[4800:] ** 2)))
     rms_out = float(np.sqrt(np.mean(y[4800:] ** 2)))
     assert rms_out > rms_in * 1.3
+
+
+def test_system_volume_and_mute_scale_output_even_in_bypass() -> None:
+    dsp = RealtimeDSP(sample_rate=48000.0, channels=2)
+    x = _sine(440.0, frames=1024, amp=0.5)
+
+    dsp.update({}, enabled=False)
+    dsp.set_system_volume(0.5, muted=False)
+    dsp.process(x)  # Ramp from 1.0 -> 0.25
+    y_half = dsp.process(x)
+    assert float(np.max(np.abs(y_half))) < float(np.max(np.abs(x))) * 0.5
+
+    dsp.set_system_volume(0.8, muted=True)
+    # Process 2 blocks so ramp finishes to 0.0
+    dsp.process(x)
+    y_muted = dsp.process(x)
+    assert float(np.max(np.abs(y_muted))) < 1e-6
+
+
+def test_100_view_switches_between_10_and_31_bands_during_playback() -> None:
+    from soundtune.audio.eq_bands import BAND_10_FREQS, STANDARD_31_FREQS
+
+    dsp = RealtimeDSP(sample_rate=48000.0, channels=2)
+    bands_10 = {str(f): 2.0 for f in BAND_10_FREQS}
+    bands_31 = {str(f): -1.5 for f in STANDARD_31_FREQS}
+    block = _sine(440.0, frames=512)
+
+    for idx in range(100):
+        dsp.update({"eq_bands": bands_10 if idx % 2 == 0 else bands_31}, enabled=True)
+        out = dsp.process(block)
+        assert out.shape == block.shape
+        assert np.all(np.isfinite(out))

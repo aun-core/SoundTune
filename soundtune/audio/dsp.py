@@ -115,6 +115,8 @@ class RealtimeDSP:
         self._zi = np.zeros((len(self._sos), self.channels, 2), dtype=np.float64)
         self._leveler_gain = 1.0
         self._limiter_env = 0.0
+        self._target_sys_gain = 1.0
+        self._current_sys_gain = 1.0
 
     def _build_sos(self, cfg: DSPConfig) -> np.ndarray:
         fs = self.sample_rate
@@ -150,6 +152,17 @@ class RealtimeDSP:
             if len(sos) != self._zi.shape[0] or self.channels != self._zi.shape[1]:
                 self._zi = np.zeros((len(sos), self.channels, 2), dtype=np.float64)
 
+    def set_system_volume(self, scalar: float, muted: bool = False) -> None:
+        """Mirror Windows default endpoint volume (0..1) and mute state smoothly."""
+        if muted:
+            target = 0.0
+        else:
+            clamped = max(0.0, min(1.0, float(scalar)))
+            # Quadratic taper feels natural on Windows audio endpoints.
+            target = clamped * clamped
+        with self._lock:
+            self._target_sys_gain = target
+
     def reset_state(self) -> None:
         with self._lock:
             self._zi.fill(0.0)
@@ -166,59 +179,74 @@ class RealtimeDSP:
         # use an old SOS state shape during a live audio stream.
         with self._lock:
             cfg = self._config
-            if not cfg.enabled:
-                return block
             sos = self._sos
+            target_sys = self._target_sys_gain
 
-            if block.ndim == 1:
-                x = block[:, np.newaxis].astype(np.float64, copy=False)
+            if not cfg.enabled:
+                if abs(target_sys - 1.0) < 1e-4 and abs(self._current_sys_gain - 1.0) < 1e-4:
+                    return block
+                y = block.astype(np.float64, copy=True)
+                if y.ndim == 1:
+                    y = y[:, np.newaxis]
             else:
-                x = block.astype(np.float64, copy=False)
+                if block.ndim == 1:
+                    x = block[:, np.newaxis].astype(np.float64, copy=False)
+                else:
+                    x = block.astype(np.float64, copy=False)
 
-            if x.shape[1] == self._zi.shape[1] and len(sos) == self._zi.shape[0]:
-                y, self._zi = sosfilt(sos, x, axis=0, zi=self._zi)
-            else:
-                y = sosfilt(sos, x, axis=0)
-                if x.shape[1] == self.channels:
-                    self._zi = np.zeros(
-                        (len(sos), self.channels, 2),
-                        dtype=np.float64,
-                    )
+                if x.shape[1] == self._zi.shape[1] and len(sos) == self._zi.shape[0]:
+                    y, self._zi = sosfilt(sos, x, axis=0, zi=self._zi)
+                else:
+                    y = sosfilt(sos, x, axis=0)
+                    if x.shape[1] == self.channels:
+                        self._zi = np.zeros(
+                            (len(sos), self.channels, 2),
+                            dtype=np.float64,
+                        )
 
-        # 2. Loudness makeup gain (dB -> linear)
-        if abs(cfg.loudness_db) > 1e-4:
-            y *= 10.0 ** (cfg.loudness_db / 20.0)
+        if cfg.enabled:
+            # 2. Loudness makeup gain (dB -> linear)
+            if abs(cfg.loudness_db) > 1e-4:
+                y *= 10.0 ** (cfg.loudness_db / 20.0)
 
-        # 3. Gentle gain leveling (1.5s RMS window)
-        if cfg.leveling_enabled and cfg.leveling_strength > 0.0:
-            rms = float(np.sqrt(np.mean(y * y) + 1e-12))
-            if rms > 1e-5:  # Ignore pure silence
-                target_rms = 0.14  # ~ -17 dBFS comfortable speech/music target
-                desired = target_rms / rms
-                # Blend by leveling_strength and clamp to sensible bounds [-9 dB, +9 dB]
-                desired = max(0.35, min(2.8, desired))
-                blended = 1.0 + cfg.leveling_strength * (desired - 1.0)
+            # 3. Gentle gain leveling (1.5s RMS window)
+            if cfg.leveling_enabled and cfg.leveling_strength > 0.0:
+                rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+                if rms > 1e-5:  # Ignore pure silence
+                    target_rms = 0.14  # ~ -17 dBFS comfortable speech/music target
+                    desired = target_rms / rms
+                    # Blend by leveling_strength and clamp to sensible bounds [-9 dB, +9 dB]
+                    desired = max(0.35, min(2.8, desired))
+                    blended = 1.0 + cfg.leveling_strength * (desired - 1.0)
+                    dt = y.shape[0] / self.sample_rate
+                    alpha = min(1.0, dt / 1.5)
+                    self._leveler_gain += alpha * (blended - self._leveler_gain)
+                    y *= self._leveler_gain
+
+            # 4. Peak / loudness limiter (fast attack, configurable release)
+            if cfg.limiter_enabled:
+                thresh_lin = 10.0 ** (cfg.limiter_threshold_db / 20.0)
+                peak = float(np.max(np.abs(y)))
                 dt = y.shape[0] / self.sample_rate
-                alpha = min(1.0, dt / 1.5)
-                self._leveler_gain += alpha * (blended - self._leveler_gain)
-                y *= self._leveler_gain
+                release_coeff = math.exp(-dt / max(0.02, cfg.limiter_release_ms / 1000.0))
+                if peak > self._limiter_env:
+                    self._limiter_env = peak
+                else:
+                    self._limiter_env = release_coeff * self._limiter_env + (1.0 - release_coeff) * peak
 
-        # 4. Peak / loudness limiter (fast attack, configurable release)
-        if cfg.limiter_enabled:
-            thresh_lin = 10.0 ** (cfg.limiter_threshold_db / 20.0)
-            peak = float(np.max(np.abs(y)))
-            dt = y.shape[0] / self.sample_rate
-            release_coeff = math.exp(-dt / max(0.02, cfg.limiter_release_ms / 1000.0))
-            if peak > self._limiter_env:
-                self._limiter_env = peak
-            else:
-                self._limiter_env = release_coeff * self._limiter_env + (1.0 - release_coeff) * peak
+                if self._limiter_env > thresh_lin:
+                    gain = thresh_lin / self._limiter_env
+                    y *= gain
+                # Hard safety ceiling against single-sample spikes
+                np.clip(y, -thresh_lin, thresh_lin, out=y)
 
-            if self._limiter_env > thresh_lin:
-                gain = thresh_lin / self._limiter_env
-                y *= gain
-            # Hard safety ceiling against single-sample spikes
-            np.clip(y, -thresh_lin, thresh_lin, out=y)
+        # 5. Smooth Windows volume / mute mirroring (for Fn+F2/F3/Mute over Virtual Audio Cable)
+        if abs(target_sys - self._current_sys_gain) > 1e-4:
+            ramp = np.linspace(self._current_sys_gain, target_sys, y.shape[0], dtype=np.float64)
+            y *= ramp[:, np.newaxis]
+            self._current_sys_gain = target_sys
+        elif abs(target_sys - 1.0) > 1e-4:
+            y *= target_sys
 
         # Final digital safety clip
         np.clip(y, -0.99, 0.99, out=y)
